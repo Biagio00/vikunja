@@ -70,11 +70,6 @@
 				"subject": "Lembrete para \"%[1]s\" (%[2]s)",
 				"message": "Este é um lembrete cordial da tarefa “%[1]s” (%[2]s)."
 			},
-			"comment": {
-				"subject": "Re: %[1]s",
-				"mentioned_subject": "%[1]s mencionou-te num comentário em \"%[2]s\"",
-				"mentioned_message": "**%[1]s** mencionou-te num comentário:"
-			},
 			"assigned": {
 				"subject_to_assignee": "Foste atribuído a \"%[1]s\" (%[2]s)",
 				"message_to_assignee": "%[1]s atribuiu-te a \"%[2]s\".",
@@ -87,16 +82,10 @@
 				"subject": "\"%[1]s\" (%[2]s) foi eliminada",
 				"message": "%[1]s eliminou a tarefa \"%[2]s\" (%[3]s)"
 			},
-			"mentioned": {
-				"subject_new": "%[1]s mencionou-te numa nova tarefa \"%[2]s\"",
-				"subject": "%[1]s mencionou-te numa tarefa \"%[2]s\"",
-				"message": "**%[1]s** mencionou-te numa tarefa:"
-			},
 			"overdue": {
 				"subject": "A tarefa \"%[1]s\" (%[2]s) está em atraso",
 				"message": "Este é um lembrete cordial da tarefa \"%[1]s\" (%[2]s) que está em atraso %[3]s e ainda por concluir.",
 				"multiple_subject": "As tuas taredas em atraso",
-				"multiple_message": "Tens as seguintes tarefas em atraso:",
 				"overdue_since": "desde %[1]s",
 				"overdue_now": "agora",
 				"overdue": "em atraso %[1]s"
@@ -137,7 +126,6 @@
 			"have_nice_day": "Tem um ótimo dia!",
 			"copy_url": "Se o botão acima não funcionar, copia o url abaixo e cola-o na barra de endereços do teu browser:",
 			"actions": {
-				"open_task": "Abrir Tarefa",
 				"open_vikunja": "Abrir Vikunja",
 				"open_project": "Abrir Projeto",
 				"open_team": "Abrir Equipa",

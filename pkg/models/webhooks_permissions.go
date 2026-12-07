@@ -22,8 +22,28 @@ import (
 )
 
 func (w *Webhook) CanRead(s *xorm.Session, a web.Auth) (bool, int, error) {
-	p := &Project{ID: w.ProjectID}
-	return p.CanRead(s, a)
+	if _, is := a.(*LinkSharing); is {
+		return false, 0, nil
+	}
+
+	// User-level webhook: user owns it
+	if w.UserID > 0 {
+		return w.UserID == a.GetID(), int(PermissionRead), nil
+	}
+
+	can, err := canReadProjectWebhooks(s, w.ProjectID, a)
+	return can, int(PermissionWrite), err
+}
+
+// Target URLs often embed the receiver's credential, so reading them needs write.
+// Archived projects stay listable.
+func canReadProjectWebhooks(s *xorm.Session, projectID int64, a web.Auth) (bool, error) {
+	p := &Project{ID: projectID}
+	can, err := p.CanWrite(s, a)
+	if IsErrProjectIsArchived(err) {
+		return can, nil
+	}
+	return can, err
 }
 
 func (w *Webhook) CanDelete(s *xorm.Session, a web.Auth) (bool, error) {
@@ -44,6 +64,30 @@ func (w *Webhook) canDoWebhook(s *xorm.Session, a web.Auth) (bool, error) {
 		return false, nil
 	}
 
+	if w.ID > 0 {
+		existing := &Webhook{ID: w.ID}
+		has, err := s.Get(existing)
+		if err != nil {
+			return false, err
+		}
+		if !has {
+			return false, nil
+		}
+		// User routes set UserID, project routes the URL project.
+		if w.UserID > 0 {
+			return existing.ProjectID == 0 && existing.UserID == w.UserID && w.UserID == a.GetID(), nil
+		}
+		if existing.ProjectID == 0 || existing.ProjectID != w.ProjectID {
+			return false, nil
+		}
+	}
+
+	// User-level webhook: user owns it or is creating new
+	if w.UserID > 0 || w.ProjectID == 0 {
+		return w.UserID == 0 || w.UserID == a.GetID(), nil
+	}
+
+	// Project-level webhook: delegate to project
 	p := &Project{ID: w.ProjectID}
-	return p.CanUpdate(s, a)
+	return p.CanWrite(s, a)
 }

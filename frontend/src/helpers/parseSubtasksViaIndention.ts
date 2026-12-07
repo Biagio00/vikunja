@@ -1,4 +1,4 @@
-import {getProjectFromPrefix, PrefixMode} from '@/modules/parseTaskText'
+import {getProjectFromPrefix, PrefixMode} from '@/modules/quickAddMagic'
 
 export interface TaskWithParent {
 	title: string,
@@ -10,7 +10,8 @@ function cleanupTitle(title: string) {
 	return title.replace(/^((\* |\+ |- )(\[ \] )?)/g, '')
 }
 
-const spaceRegex = /^ */
+// Indention can be spaces or tabs (lists pasted from outliners and editors often use tabs)
+const spaceRegex = /^[ \t]*/
 
 /**
  * @param taskTitles should be multiple lines of task tiles with indention to declare their parent/subtask
@@ -20,11 +21,11 @@ export function parseSubtasksViaIndention(taskTitles: string, prefixMode: Prefix
 	let titles = taskTitles
 		.split(/[\r\n]+/)
 		.filter(t => t.replace(/\s/g, '').length > 0) // Remove titles which are empty or only contain spaces / tabs
-	
+
 	if (titles.length == 0) {
 		return []
 	}
-	
+
 	const spaceOnFirstLine = /^(\t| )+/
 	const spaces = spaceOnFirstLine.exec(titles[0])
 	if (spaces !== null) {
@@ -62,7 +63,7 @@ export function parseSubtasksViaIndention(taskTitles: string, prefixMode: Prefix
 		if (matchedSpaces > 0) {
 			// Go up the tree to find the first task with less indention than the current one
 			let pi = 1
-			let parentSpaces = 0
+			let parentSpaces: number
 			do {
 				task.parent = cleanupTitle(titles[index - pi])
 				pi++

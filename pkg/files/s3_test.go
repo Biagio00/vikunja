@@ -19,13 +19,18 @@ package files
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	"code.vikunja.io/api/pkg/config"
 	"code.vikunja.io/api/pkg/db"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 
 	"github.com/stretchr/testify/assert"
@@ -47,9 +52,9 @@ func TestFileStorageIntegration(t *testing.T) {
 	}
 
 	t.Run("Initialize file handler with s3", func(t *testing.T) {
-		err := InitFileHandler()
+		err := InitFileHandler(context.Background())
 		require.NoError(t, err, "Failed to initialize file handler with type: s3")
-		assert.NotNil(t, afs, "File system should be initialized")
+		assert.NotNil(t, storage, "File storage should be initialized")
 	})
 
 	t.Run("Create and retrieve file with s3", func(t *testing.T) {
@@ -71,8 +76,10 @@ func TestFileStorageIntegration(t *testing.T) {
 		assert.Equal(t, int64(1), createdFile.CreatedByID, "Creator ID should match")
 
 		// Load file metadata from database
+		s := db.NewSession()
+		defer s.Close()
 		loadedFile := &File{ID: createdFile.ID}
-		err = loadedFile.LoadFileMetaByID()
+		err = loadedFile.LoadFileMetaByID(s)
 		require.NoError(t, err, "Failed to load file metadata")
 		assert.Equal(t, testFileName, loadedFile.Name, "Loaded file name should match")
 		assert.Equal(t, uint64(len(testContent)), loadedFile.Size, "Loaded file size should match")
@@ -94,8 +101,6 @@ func TestFileStorageIntegration(t *testing.T) {
 		assert.NotNil(t, fileInfo, "File info should not be nil")
 
 		// Delete file
-		s := db.NewSession()
-		defer s.Close()
 		err = loadedFile.Delete(s)
 		require.NoError(t, err, "Failed to delete file")
 
@@ -176,6 +181,31 @@ func TestFileStorageIntegration(t *testing.T) {
 		require.NoError(t, err, "Failed to delete large file")
 	})
 
+	t.Run("Store previews with s3", func(t *testing.T) {
+		assertStoresPreviews(t, storage)
+	})
+
+	t.Run("Remove previews with a file with s3", func(t *testing.T) {
+		db.LoadAndAssertFixtures(t)
+		s := db.NewSession()
+		defer s.Close()
+
+		file, err := Create(bytes.NewReader([]byte("content")), "previewed.txt", 7, &testauth{id: 1})
+		require.NoError(t, err)
+		without, err := Create(bytes.NewReader([]byte("content")), "not-previewed.txt", 7, &testauth{id: 1})
+		require.NoError(t, err)
+		require.NoError(t, file.SavePreview(PreviewSmall, []byte("preview")))
+		require.NoError(t, file.SavePreview(PreviewExtraLarge, []byte("preview")))
+
+		require.NoError(t, file.Delete(s))
+		require.NoError(t, without.Delete(s))
+
+		for _, size := range StoredPreviewSizes {
+			_, _, err := file.OpenPreview(size)
+			require.ErrorIs(t, err, fs.ErrNotExist, "size %s", size)
+		}
+	})
+
 	t.Run("File not found with s3", func(t *testing.T) {
 		db.LoadAndAssertFixtures(t)
 
@@ -183,10 +213,12 @@ func TestFileStorageIntegration(t *testing.T) {
 		nonExistentFile := &File{ID: 999999}
 		err := nonExistentFile.LoadFileByID()
 		require.Error(t, err, "Loading non-existent file should error")
-		assert.True(t, os.IsNotExist(err), "Error should indicate file does not exist")
+		assert.True(t, IsErrFileDoesNotExist(err), "Error should be ErrFileDoesNotExist")
 
 		// Try to load metadata for non-existent file
-		err = nonExistentFile.LoadFileMetaByID()
+		s := db.NewSession()
+		defer s.Close()
+		err = nonExistentFile.LoadFileMetaByID(s)
 		require.Error(t, err, "Loading metadata for non-existent file should error")
 		assert.True(t, IsErrFileDoesNotExist(err), "Error should be ErrFileDoesNotExist")
 	})
@@ -194,24 +226,7 @@ func TestFileStorageIntegration(t *testing.T) {
 
 // TestInitFileHandler_S3Configuration tests S3 configuration validation
 func TestInitFileHandler_S3Configuration(t *testing.T) {
-	// Save original config values
-	originalType := config.FilesType.GetString()
-	originalEndpoint := config.FilesS3Endpoint.GetString()
-	originalBucket := config.FilesS3Bucket.GetString()
-	originalRegion := config.FilesS3Region.GetString()
-	originalAccessKey := config.FilesS3AccessKey.GetString()
-	originalSecretKey := config.FilesS3SecretKey.GetString()
-
-	// Restore config after test
-	defer func() {
-		config.FilesType.Set(originalType)
-		config.FilesS3Endpoint.Set(originalEndpoint)
-		config.FilesS3Bucket.Set(originalBucket)
-		config.FilesS3Region.Set(originalRegion)
-		config.FilesS3AccessKey.Set(originalAccessKey)
-		config.FilesS3SecretKey.Set(originalSecretKey)
-		_ = InitFileHandler()
-	}()
+	resetFilesStateAfterTest(t)
 
 	t.Run("valid S3 configuration", func(t *testing.T) {
 		config.FilesType.Set("s3")
@@ -224,7 +239,7 @@ func TestInitFileHandler_S3Configuration(t *testing.T) {
 		// With valid configuration, InitFileHandler will succeed at config parsing
 		// but fail at storage validation (since the S3 endpoint isn't real).
 		// The error should be from validation, not from config parsing.
-		err := InitFileHandler()
+		err := InitFileHandler(context.Background())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "storage validation failed")
 	})
@@ -237,7 +252,7 @@ func TestInitFileHandler_S3Configuration(t *testing.T) {
 		config.FilesS3SecretKey.Set("test-secret-key")
 
 		// This should return an error for missing endpoint
-		err := InitFileHandler()
+		err := InitFileHandler(context.Background())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "endpoint")
 	})
@@ -250,7 +265,7 @@ func TestInitFileHandler_S3Configuration(t *testing.T) {
 		config.FilesS3SecretKey.Set("test-secret-key")
 
 		// This should return an error for missing bucket
-		err := InitFileHandler()
+		err := InitFileHandler(context.Background())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "bucket")
 	})
@@ -263,7 +278,7 @@ func TestInitFileHandler_S3Configuration(t *testing.T) {
 		config.FilesS3SecretKey.Set("test-secret-key")
 
 		// This should return an error for missing access key
-		err := InitFileHandler()
+		err := InitFileHandler(context.Background())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "access key")
 	})
@@ -276,116 +291,93 @@ func TestInitFileHandler_S3Configuration(t *testing.T) {
 		config.FilesS3SecretKey.Set("")
 
 		// This should return an error for missing secret key
-		err := InitFileHandler()
+		err := InitFileHandler(context.Background())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "secret key")
 	})
 }
 
 func TestInitFileHandler_LocalFilesystem(t *testing.T) {
-	// Save original config values
-	originalType := config.FilesType.GetString()
-	originalBasePath := config.FilesBasePath.GetString()
-
-	// Create a temp directory for the test
-	tempDir := t.TempDir()
-
-	// Restore config after test
-	defer func() {
-		config.FilesType.Set(originalType)
-		config.FilesBasePath.Set(originalBasePath)
-	}()
+	resetFilesStateAfterTest(t)
 
 	// Test with local filesystem using writable temp directory
 	config.FilesType.Set("local")
-	config.FilesBasePath.Set(tempDir)
+	config.FilesBasePath.Set(t.TempDir())
 
 	// This should not return an error
-	err := InitFileHandler()
+	err := InitFileHandler(context.Background())
 	require.NoError(t, err)
 
-	// Verify that afs is initialized
-	assert.NotNil(t, afs)
+	// Verify that storage is initialized
+	assert.NotNil(t, storage)
 }
 
-type fakeS3PutObjectClient struct {
-	lastInput *s3.PutObjectInput
-	err       error
-}
+func TestValidateFileStorageS3HonorsContext(t *testing.T) {
+	originalStorage := storage
+	originalType := config.FilesType.GetString()
+	t.Cleanup(func() {
+		storage = originalStorage
+		config.FilesType.Set(originalType)
+	})
 
-func (f *fakeS3PutObjectClient) PutObject(_ context.Context, input *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
-	f.lastInput = input
-	if f.err != nil {
-		return nil, f.err
+	config.FilesType.Set("s3")
+	storage = newS3Storage("test-bucket", "", s3.New(s3.Options{
+		Region:       "us-east-1",
+		BaseEndpoint: aws.String("http://10.255.255.1:9999"),
+	}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- ValidateFileStorage(ctx)
+	}()
+
+	select {
+	case err := <-done:
+		require.Error(t, err)
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("ValidateFileStorage ignored the cancelled context")
 	}
-	return &s3.PutObjectOutput{}, nil
 }
 
-func TestFileSave_S3_UsesSeekableReader(t *testing.T) {
-	originalClient := s3Client
-	originalBucket := s3Bucket
-	t.Cleanup(func() {
-		s3Client = originalClient
-		s3Bucket = originalBucket
-	})
+func TestS3Storage_EnsureAndValidateBasePath(t *testing.T) {
+	s := newS3Storage("bucket", "files", nil)
 
-	client := &fakeS3PutObjectClient{}
-	s3Client = client
-	s3Bucket = "test-bucket"
-
-	content := []byte("seekable-content")
-	file := &File{ID: 123, Size: uint64(len(content))}
-
-	err := file.Save(bytes.NewReader(content))
-	require.NoError(t, err)
-
-	require.NotNil(t, client.lastInput)
-	assert.Equal(t, "test-bucket", *client.lastInput.Bucket)
-	assert.Equal(t, file.getAbsoluteFilePath(), *client.lastInput.Key)
-	require.NotNil(t, client.lastInput.ContentLength)
-	assert.Equal(t, int64(len(content)), *client.lastInput.ContentLength)
-	assert.IsType(t, &bytes.Reader{}, client.lastInput.Body)
+	require.NoError(t, s.Ensure())
+	require.NoError(t, s.ValidateBasePath())
 }
 
-func TestFileSave_S3_ReturnsErrorOnPutObjectFailure(t *testing.T) {
-	originalClient := s3Client
-	originalBucket := s3Bucket
-	t.Cleanup(func() {
-		s3Client = originalClient
-		s3Bucket = originalBucket
+func TestS3Storage_OpenWithoutContentLength(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("chunked"))
+		// Flushing early makes net/http respond chunked, without a Content-Length.
+		w.(http.Flusher).Flush()
+	}))
+	t.Cleanup(server.Close)
+
+	s := newS3Storage("bucket", "", s3.New(s3.Options{
+		Region:       "us-east-1",
+		BaseEndpoint: aws.String(server.URL),
+		UsePathStyle: true,
+		Credentials:  aws.AnonymousCredentials{},
+	}))
+
+	t.Run("Open", func(t *testing.T) {
+		content, err := s.Open("file")
+		require.NoError(t, err)
+		defer content.Close()
+		body, err := io.ReadAll(content)
+		require.NoError(t, err)
+		assert.Equal(t, "chunked", string(body))
 	})
 
-	client := &fakeS3PutObjectClient{err: errors.New("boom")}
-	s3Client = client
-	s3Bucket = "test-bucket"
-
-	content := []byte("test-content")
-	file := &File{ID: 789, Size: uint64(len(content))}
-
-	err := file.Save(bytes.NewReader(content))
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to upload file to S3")
-}
-
-func TestFileSave_S3_UsesActualReaderSizeOnMismatch(t *testing.T) {
-	originalClient := s3Client
-	originalBucket := s3Bucket
-	t.Cleanup(func() {
-		s3Client = originalClient
-		s3Bucket = originalBucket
+	t.Run("OpenWithSize", func(t *testing.T) {
+		content, size, err := s.OpenWithSize("file")
+		require.NoError(t, err)
+		defer content.Close()
+		assert.Equal(t, int64(-1), size)
 	})
-
-	client := &fakeS3PutObjectClient{}
-	s3Client = client
-	s3Bucket = "test-bucket"
-
-	content := []byte("mismatch-content")
-	file := &File{ID: 999, Size: uint64(len(content) + 10)}
-
-	err := file.Save(bytes.NewReader(content))
-	require.NoError(t, err)
-
-	require.NotNil(t, client.lastInput)
-	require.NotNil(t, client.lastInput.ContentLength)
-	assert.Equal(t, int64(len(content)), *client.lastInput.ContentLength)
 }

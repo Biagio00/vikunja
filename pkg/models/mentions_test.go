@@ -114,8 +114,11 @@ func TestSendingMentionNotification(t *testing.T) {
 		db.LoadAndAssertFixtures(t)
 		s := db.NewSession()
 		defer s.Close()
+		grantUser1WriteOnProject3(t, s)
 
 		task, err := GetTaskByIDSimple(s, 32)
+		require.NoError(t, err)
+		project, err := GetProjectSimpleByID(s, task.ProjectID)
 		require.NoError(t, err)
 		tc := &TaskComment{
 			Comment: `<p>Lorem Ipsum <mention-user data-id="user1">@user1</mention-user> <mention-user data-id="user2">@user2</mention-user> <mention-user data-id="user3">@user3</mention-user> <mention-user data-id="user4">@user4</mention-user> <mention-user data-id="user5">@user5</mention-user> <mention-user data-id="user6">@user6</mention-user></p>`,
@@ -127,6 +130,7 @@ func TestSendingMentionNotification(t *testing.T) {
 			Doer:    u,
 			Task:    &task,
 			Comment: tc,
+			Project: project,
 		}
 
 		_, err = notifyMentionedUsers(s, &task, tc.Comment, n)
@@ -168,8 +172,11 @@ func TestSendingMentionNotification(t *testing.T) {
 		db.LoadAndAssertFixtures(t)
 		s := db.NewSession()
 		defer s.Close()
+		grantUser1WriteOnProject3(t, s)
 
 		task, err := GetTaskByIDSimple(s, 32)
+		require.NoError(t, err)
+		project, err := GetProjectSimpleByID(s, task.ProjectID)
 		require.NoError(t, err)
 		tc := &TaskComment{
 			Comment: `<p>Lorem Ipsum <mention-user data-id="user2">@user2</mention-user></p>`,
@@ -181,6 +188,7 @@ func TestSendingMentionNotification(t *testing.T) {
 			Doer:    u,
 			Task:    &task,
 			Comment: tc,
+			Project: project,
 		}
 
 		_, err = notifyMentionedUsers(s, &task, tc.Comment, n)

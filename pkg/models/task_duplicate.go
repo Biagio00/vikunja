@@ -17,6 +17,9 @@
 package models
 
 import (
+	"bytes"
+	"io"
+
 	"code.vikunja.io/api/pkg/files"
 	"code.vikunja.io/api/pkg/web"
 
@@ -29,7 +32,7 @@ type TaskDuplicate struct {
 	TaskID int64 `json:"-" param:"projecttask"`
 
 	// The duplicated task
-	Task *Task `json:"duplicated_task,omitempty"`
+	Task *Task `json:"duplicated_task,omitempty" readOnly:"true" doc:"The newly created duplicate task, populated by the server in the response."`
 
 	web.Permissions `json:"-"`
 	web.CRUDable    `json:"-"`
@@ -46,7 +49,7 @@ func (td *TaskDuplicate) CanCreate(s *xorm.Session, a web.Auth) (canCreate bool,
 
 	// Need write access on the project to create tasks in it
 	p := &Project{ID: originalTask.ProjectID}
-	return p.CanUpdate(s, a)
+	return p.CanWrite(s, a)
 }
 
 // Create duplicates a task
@@ -62,6 +65,11 @@ func (td *TaskDuplicate) CanCreate(s *xorm.Session, a web.Auth) (canCreate bool,
 // @Failure 500 {object} models.Message "Internal error"
 // @Router /tasks/{taskID}/duplicate [put]
 func (td *TaskDuplicate) Create(s *xorm.Session, doer web.Auth) (err error) {
+	_, views, err := lockViewsAndTasksForWrite(s, doer, []int64{td.TaskID})
+	if err != nil {
+		return err
+	}
+
 	// Get the original task with all details
 	originalTask := &Task{ID: td.TaskID}
 	err = originalTask.ReadOne(s, doer)
@@ -87,7 +95,7 @@ func (td *TaskDuplicate) Create(s *xorm.Session, doer web.Auth) (err error) {
 		Reminders:   originalTask.Reminders,
 	}
 
-	err = createTask(s, newTask, doer, true, true)
+	err = unwrapBulkCreateError(createTasksInViews(s, newTask.ProjectID, []*Task{newTask}, doer, true, true, false, views))
 	if err != nil {
 		return err
 	}
@@ -119,7 +127,7 @@ func (td *TaskDuplicate) Create(s *xorm.Session, doer web.Auth) (err error) {
 		attachment.ID = 0
 		attachment.TaskID = newTask.ID
 		attachment.File = &files.File{ID: attachment.FileID}
-		if err := attachment.File.LoadFileMetaByID(); err != nil {
+		if err := attachment.File.LoadFileMetaByID(s); err != nil {
 			if files.IsErrFileDoesNotExist(err) {
 				continue
 			}
@@ -131,7 +139,11 @@ func (td *TaskDuplicate) Create(s *xorm.Session, doer web.Auth) (err error) {
 
 		sourceFile := attachment.File.File
 		defer sourceFile.Close()
-		err := attachment.NewAttachment(s, sourceFile, attachment.File.Name, attachment.File.Size, doer)
+		buf, err := io.ReadAll(sourceFile)
+		if err != nil {
+			return err
+		}
+		err = attachment.NewAttachment(s, bytes.NewReader(buf), attachment.File.Name, uint64(len(buf)), doer)
 		if err != nil {
 			return err
 		}

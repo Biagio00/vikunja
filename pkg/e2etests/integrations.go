@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -59,9 +60,14 @@ var (
 // Unlike setupTestEnv in pkg/webtests/, this does NOT call events.Fake(),
 // so events are dispatched through the real Watermill router to registered listeners.
 func setupE2ETestEnv(ctx context.Context) (e *echo.Echo, err error) {
+	// Handlers from the previous test outlive its cancelled context and hold DB
+	// sessions, which makes LoadFixtures below fail with "database table is locked".
+	events.WaitForPendingHandlers()
+
 	config.InitDefaultConfig()
 	config.ServicePublicURL.Set("https://localhost")
 	config.WebhooksEnabled.Set(true)
+	config.OutgoingRequestsAllowNonRoutableIPs.Set(true)
 
 	log.InitLogger()
 
@@ -120,12 +126,17 @@ func createRequest(e *echo.Echo, method string, payload string, queryParam url.V
 	return
 }
 
+// testSessionID is the sessions.yml fixture row of a fixture user; user JWTs need a live session.
+func testSessionID(u *user.User) string {
+	return "test-session-" + strconv.FormatInt(u.ID, 10)
+}
+
 // addUserTokenToContext creates a JWT for the user and sets it on the echo context
 func addUserTokenToContext(t *testing.T, u *user.User, c *echo.Context) {
-	token, err := auth.NewUserJWTAuthtoken(u, "test-session-id")
+	token, err := auth.NewUserJWTAuthtoken(u, testSessionID(u))
 	require.NoError(t, err)
 	tken, err := jwt.Parse(token, func(_ *jwt.Token) (interface{}, error) {
-		return []byte(config.ServiceJWTSecret.GetString()), nil
+		return []byte(config.ServiceSecret.GetString()), nil
 	})
 	require.NoError(t, err)
 	c.Set("user", tken)

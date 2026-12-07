@@ -3,7 +3,7 @@
 		class="loader-container"
 		:class="{
 			'is-loading': isLoadingProject,
-			'is-archived': currentProject?.isArchived,
+			'is-archived': currentProject.is_archived,
 		}"
 	>
 		<h1 class="project-title-print">
@@ -11,12 +11,49 @@
 		</h1>
 
 		<div
+			ref="switchViewContainerRef"
 			class="switch-view-container d-print-none"
 			:class="{'is-justify-content-flex-end': views.length === 1}"
 		>
-			<div
+			<!-- Dropdown mode when buttons overflow -->
+			<Dropdown
+				v-if="isOverflowing && views.length > 1"
+				class="switch-view-dropdown"
+			>
+				<template #trigger="{ toggleOpen, open }">
+					<SwitchView
+						:is="BaseButton"
+						class="switch-view-dropdown-trigger"
+						:aria-expanded="open"
+						@click="toggleOpen"
+					>
+						{{ activeViewTitle }}
+						<Icon
+							icon="chevron-down"
+							class="dropdown-icon"
+						/>
+					</SwitchView>
+				</template>
+				<template #default="{ close }">
+					<div @click="close">
+						<DropdownItem
+							v-for="view in views"
+							:key="view.id"
+							:to="getViewRoute(view)"
+							:class="{'is-active': view.id === viewId}"
+						>
+							{{ getViewTitle(view) }}
+						</DropdownItem>
+					</div>
+				</template>
+			</Dropdown>
+
+			<!-- Inline buttons, hidden when overflowing but kept in DOM for width measurement -->
+			<SwitchView
 				v-if="views.length > 1"
-				class="switch-view"
+				ref="switchViewRef"
+				:class="{'switch-view--hidden': isOverflowing || !overflowChecked}"
+				:aria-hidden="isOverflowing || undefined"
 			>
 				<BaseButton
 					v-for="view in views"
@@ -24,15 +61,16 @@
 					class="switch-view-button"
 					:class="{'is-active': view.id === viewId}"
 					:to="getViewRoute(view)"
+					:tabindex="isOverflowing ? -1 : undefined"
 				>
 					{{ getViewTitle(view) }}
 				</BaseButton>
-			</div>
+			</SwitchView>
 			<slot name="header" />
 		</div>
 		<CustomTransition name="fade">
 			<Message
-				v-if="currentProject?.isArchived"
+				v-if="currentProject.is_archived"
 				variant="warning"
 				class="mbe-4"
 			>
@@ -45,48 +83,78 @@
 </template>
 
 <script setup lang="ts">
-import {computed} from 'vue'
+import {computed, ref, watch, nextTick, onMounted} from 'vue'
+import {unrefElement, useResizeObserver} from '@vueuse/core'
 import {useI18n} from 'vue-i18n'
 
 import BaseButton from '@/components/base/BaseButton.vue'
+import Dropdown from '@/components/misc/Dropdown.vue'
+import DropdownItem from '@/components/misc/DropdownItem.vue'
+import Icon from '@/components/misc/Icon'
 import Message from '@/components/misc/Message.vue'
 import CustomTransition from '@/components/misc/CustomTransition.vue'
+import SwitchView from '@/components/misc/SwitchView.vue'
 
 import {getProjectTitle} from '@/helpers/getProjectTitle'
 import {useTitle} from '@/composables/useTitle'
 
-import {useBaseStore} from '@/stores/base'
-import {useProjectStore} from '@/stores/projects'
 import {useViewFiltersStore} from '@/stores/viewFilters'
+import {useCurrentProject} from '@/composables/useCurrentProject'
 
-import type {IProject} from '@/modelTypes/IProject'
-import type {IProjectView} from '@/modelTypes/IProjectView'
+import type {ProjectView} from '@/client/generated'
+import {normalizeProject} from '@/client/queries/projects'
 
 const props = defineProps<{
 	isLoadingProject: boolean,
-	projectId: IProject['id'],
-	viewId: IProjectView['id'],
+	projectId: number,
+	viewId: number,
 }>()
 
 const {t} = useI18n()
 
-const baseStore = useBaseStore()
-const projectStore = useProjectStore()
 const viewFiltersStore = useViewFiltersStore()
+const {currentProject: queriedProject} = useCurrentProject()
 
-const currentProject = computed<IProject>(() => {
-	return baseStore.currentProject || {
-		id: 0,
-		title: '',
-		isArchived: false,
-		maxPermission: null,
+const switchViewContainerRef = ref<HTMLElement>()
+const switchViewRef = ref<InstanceType<typeof SwitchView>>()
+const isOverflowing = ref(false)
+const overflowChecked = ref(false)
+
+function checkOverflow() {
+	const switchView = unrefElement(switchViewRef)
+	if (!switchView || !switchViewContainerRef.value) {
+		return
 	}
+	const buttonsWidth = switchView.scrollWidth
+	const containerWidth = switchViewContainerRef.value.clientWidth
+	isOverflowing.value = buttonsWidth > containerWidth
+	overflowChecked.value = true
+}
+
+onMounted(() => {
+	checkOverflow()
 })
+
+useResizeObserver(switchViewContainerRef, () => {
+	requestAnimationFrame(() => checkOverflow())
+})
+
+const currentProject = computed(() => queriedProject.value ?? normalizeProject({id: 0}))
 useTitle(() => currentProject.value?.id ? getProjectTitle(currentProject.value) : '')
 
-const views = computed(() => projectStore.projects[props.projectId]?.views)
+const views = computed(() => currentProject.value.views)
 
-function getViewTitle(view: IProjectView) {
+const activeViewTitle = computed(() => {
+	const activeView = views.value.find((view: ProjectView) => view.id === props.viewId)
+	return activeView ? getViewTitle(activeView) : ''
+})
+
+// Re-check overflow when views change
+watch(views, () => {
+	nextTick(() => checkOverflow())
+})
+
+function getViewTitle(view: ProjectView) {
 	switch (view.title) {
 		case 'List':
 			return t('project.list.title')
@@ -98,14 +166,15 @@ function getViewTitle(view: IProjectView) {
 			return t('project.kanban.title')
 	}
 
-	return view.title
+	return view.title ?? ''
 }
 
-function getViewRoute(view: IProjectView) {
-	const storedQuery = viewFiltersStore.getViewQuery(view.id)
+function getViewRoute(view: ProjectView) {
+	const viewId = view.id ?? 0
+	const storedQuery = viewFiltersStore.getViewQuery(viewId)
 	return {
 		name: 'project.view',
-		params: {projectId: props.projectId, viewId: view.id},
+		params: {projectId: props.projectId, viewId},
 		query: storedQuery,
 	}
 }
@@ -113,6 +182,7 @@ function getViewRoute(view: IProjectView) {
 
 <style lang="scss" scoped>
 .switch-view-container {
+	position: relative;
 	min-block-size: $switch-view-height;
 	margin-block-end: 1rem;
 	
@@ -127,36 +197,28 @@ function getViewRoute(view: IProjectView) {
 	}
 }
 
-.switch-view {
-	background: var(--white);
-	display: inline-flex;
-	border-radius: $radius;
-	font-size: .75rem;
-	box-shadow: var(--shadow-sm);
-	padding: .5rem;
+.switch-view--hidden {
+	position: absolute;
+	visibility: hidden;
+	pointer-events: none;
+	white-space: nowrap;
+	inset-inline-start: 0;
+	inset-inline-end: 0;
+	overflow: hidden;
 }
 
-.switch-view-button {
-	padding: .25rem .5rem;
-	display: block;
-	border-radius: $radius;
-	transition: all 100ms;
+.switch-view-dropdown-trigger {
+	cursor: pointer;
+	display: inline-flex;
+	align-items: center;
+	gap: .25rem;
+	font-weight: bold;
+	color: var(--switch-view-color);
+	background: var(--switch-view-active-background);
+}
 
-	&:not(:last-child) {
-		margin-inline-end: .5rem;
-	}
-
-	&:hover {
-		color: var(--switch-view-color);
-		background: var(--primary);
-	}
-
-	&.is-active {
-		color: var(--switch-view-color);
-		background: var(--primary);
-		font-weight: bold;
-		box-shadow: var(--shadow-xs);
-	}
+.dropdown-icon {
+	font-size: .6rem;
 }
 
 // FIXME: this should be in notification and set via a prop

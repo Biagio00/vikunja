@@ -1,5 +1,8 @@
 <template>
-	<div class="message-wrapper">
+	<div
+		class="message-wrapper"
+		:role="variant === 'danger' ? 'alert' : undefined"
+	>
 		<div
 			class="message"
 			:class="[variant, textAlignClass]"
@@ -35,6 +38,8 @@ const textAlignClass = computed(() => TEXT_ALIGN_MAP[props.textAlign])
 .message-wrapper {
 	border-radius: $radius;
 	background: var(--white);
+	// Modal dialogs set white text for their dark backdrop
+	color: var(--text);
 }
 
 .message {

@@ -19,14 +19,17 @@ package migration
 import (
 	"os"
 	"testing"
+	"time"
 
 	"code.vikunja.io/api/pkg/events"
 
 	"code.vikunja.io/api/pkg/config"
+	"code.vikunja.io/api/pkg/db"
 	"code.vikunja.io/api/pkg/files"
 	"code.vikunja.io/api/pkg/log"
 	"code.vikunja.io/api/pkg/models"
 	"code.vikunja.io/api/pkg/user"
+	"code.vikunja.io/api/pkg/utils"
 )
 
 // TestMain is the main test function used to bootstrap the test env
@@ -36,11 +39,25 @@ func TestMain(m *testing.M) {
 
 	// Set default config
 	config.InitDefaultConfig()
+	// Allow non-routable IPs in tests so httptest.NewServer (127.0.0.1) works
+	config.OutgoingRequestsAllowNonRoutableIPs.Set("true")
+
+	utils.RetryBaseDelay = time.Millisecond
 
 	// Some tests use the file engine, so we'll need to initialize that
 	files.InitTests()
 	user.InitTests()
 	models.SetupTests()
+
+	// models.SetupTests only syncs model tables; this package owns migration_status.
+	x, err := db.CreateTestEngine()
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := x.Sync2(&Status{}); err != nil {
+		log.Fatal(err)
+	}
+
 	events.Fake()
 	os.Exit(m.Run())
 }

@@ -34,6 +34,20 @@ type ProjectUserOpts struct {
 	MatchFuzzily                bool
 }
 
+// SearchUsers performs the global user search shared by both API versions:
+// it lists users matching the search string and obfuscates their email
+// addresses before returning.
+func SearchUsers(s *xorm.Session, search string, currentUser *User) (users []*User, err error) {
+	users, err = ListUsers(s, search, currentUser, nil)
+	if err != nil {
+		return nil, err
+	}
+	for i := range users {
+		users[i].Email = ""
+	}
+	return users, nil
+}
+
 // ListUsers returns a list with all users, filtered by an optional search string
 func ListUsers(s *xorm.Session, search string, currentUser *User, opts *ProjectUserOpts) (users []*User, err error) {
 	if opts == nil {
@@ -76,7 +90,7 @@ func ListUsers(s *xorm.Session, search string, currentUser *User, opts *ProjectU
 
 			var usernameCond builder.Cond = builder.Eq{"username": queryPart}
 			if db.Type() == schemas.POSTGRES {
-				usernameCond = builder.Expr("username ILIKE ?", queryPart)
+				usernameCond = builder.Expr("LOWER(username) = LOWER(?)", queryPart)
 			}
 			if db.Type() == schemas.SQLITE {
 				usernameCond = builder.Expr("username = ? COLLATE NOCASE", queryPart)
@@ -147,8 +161,78 @@ func ListUsers(s *xorm.Session, search string, currentUser *User, opts *ProjectU
 		}
 	}
 
+	// Fuzzy matching is exempt: it only lists users who already have access
+	// to the project, so restricting it would hide shared outsiders.
+	if config.ServiceRestrictSearchToExternalTeams.GetBool() && !opts.MatchFuzzily {
+		var inExternalTeam bool
+		inExternalTeam, err = s.
+			Table("team_members").
+			Join("INNER", "teams", "teams.id = team_members.team_id").
+			Where(builder.And(
+				builder.Eq{"team_members.user_id": currentUser.ID},
+				builder.Neq{"teams.external_id": ""},
+			)).
+			Exist()
+		if err != nil {
+			return nil, err
+		}
+
+		if inExternalTeam {
+			cond = builder.And(
+				cond,
+				builder.Or(
+					builder.In("id", externalTeamMemberIDs),
+					builder.And(
+						builder.In("email", queryParts),
+						builder.Eq{"discoverable_by_email": true},
+					),
+				),
+			)
+		}
+	}
+
+	notSomeoneElsesBot := builder.Or(
+		builder.IsNull{"bot_owner_id"},
+		builder.Eq{"bot_owner_id": 0},
+		builder.Eq{"bot_owner_id": currentUser.ID},
+	)
+
+	// Own bots: filtered by the search string when one is provided (matched
+	// against username and name), but bypass the discoverable_by_name flag
+	// regular users have. Without a search, ListUsers only returns rows when
+	// ReturnAllIfNoSearchProvided is set, so we surface own bots there too.
+	var ownBotCond builder.Cond = builder.Eq{"bot_owner_id": currentUser.ID}
+	if search != "" {
+		botSearchConds := []builder.Cond{}
+		for _, queryPart := range queryParts {
+			if opts.MatchFuzzily {
+				botSearchConds = append(botSearchConds,
+					db.ILIKE("name", queryPart),
+					db.ILIKE("username", queryPart),
+				)
+				continue
+			}
+
+			botSearchConds = append(botSearchConds,
+				db.ILIKE("username", queryPart),
+				db.ILIKE("name", queryPart),
+			)
+		}
+		ownBotCond = builder.And(
+			builder.Eq{"bot_owner_id": currentUser.ID},
+			builder.Or(botSearchConds...),
+		)
+	}
+	if opts.AdditionalCond != nil {
+		ownBotCond = builder.And(ownBotCond, opts.AdditionalCond)
+	}
+
 	err = s.
-		Where(cond).
+		Where(builder.Or(
+			builder.And(cond, notSomeoneElsesBot),
+			ownBotCond,
+		)).
+		OrderBy("id").
 		Find(&users)
 
 outer:

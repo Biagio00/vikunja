@@ -54,34 +54,47 @@ package routes
 import (
 	"context"
 	"log/slog"
+	"mime"
+	"net/http"
 	"strings"
 	"time"
 
 	"code.vikunja.io/api/pkg/config"
+	"code.vikunja.io/api/pkg/license"
 	"code.vikunja.io/api/pkg/log"
 	"code.vikunja.io/api/pkg/models"
+	"code.vikunja.io/api/pkg/modules/auth"
+	"code.vikunja.io/api/pkg/modules/auth/oauth2server"
 	"code.vikunja.io/api/pkg/modules/auth/openid"
 	"code.vikunja.io/api/pkg/modules/background"
 	backgroundHandler "code.vikunja.io/api/pkg/modules/background/handler"
 	"code.vikunja.io/api/pkg/modules/background/unsplash"
 	"code.vikunja.io/api/pkg/modules/background/upload"
+	mcpmodule "code.vikunja.io/api/pkg/modules/mcp"
 	"code.vikunja.io/api/pkg/modules/migration"
+	csvmigrator "code.vikunja.io/api/pkg/modules/migration/csv"
 	migrationHandler "code.vikunja.io/api/pkg/modules/migration/handler"
 	microsofttodo "code.vikunja.io/api/pkg/modules/migration/microsoft-todo"
 	"code.vikunja.io/api/pkg/modules/migration/ticktick"
 	"code.vikunja.io/api/pkg/modules/migration/todoist"
 	"code.vikunja.io/api/pkg/modules/migration/trello"
 	vikunja_file "code.vikunja.io/api/pkg/modules/migration/vikunja-file"
+	"code.vikunja.io/api/pkg/modules/migration/wekan"
 	"code.vikunja.io/api/pkg/plugins"
 	apiv1 "code.vikunja.io/api/pkg/routes/api/v1"
+	adminapi "code.vikunja.io/api/pkg/routes/api/v1/admin"
+	apiv2 "code.vikunja.io/api/pkg/routes/api/v2"
 	"code.vikunja.io/api/pkg/routes/caldav"
+	"code.vikunja.io/api/pkg/routes/feeds"
+	vmiddleware "code.vikunja.io/api/pkg/routes/middleware"
 	"code.vikunja.io/api/pkg/version"
 	"code.vikunja.io/api/pkg/web/handler"
+	ws "code.vikunja.io/api/pkg/websocket"
 
 	"github.com/getsentry/sentry-go"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/labstack/echo/v5"
 	"github.com/labstack/echo/v5/middleware"
-	"github.com/ulule/limiter/v3"
 )
 
 // matchCORSOrigin checks if an origin matches any of the allowed origin patterns.
@@ -112,6 +125,14 @@ func matchCORSOrigin(origin string, allowedOrigins []string) (string, bool, erro
 	return "", false, nil
 }
 
+func corsOriginAllowed(origin string) bool {
+	if !config.CorsEnable.GetBool() {
+		return false
+	}
+	_, ok, err := matchCORSOrigin(origin, config.CorsOrigins.GetStringSlice())
+	return ok && err == nil
+}
+
 // NewEcho registers a new Echo instance
 func NewEcho() *echo.Echo {
 	// Configure Echo with a router that unescapes path parameters.
@@ -123,48 +144,42 @@ func NewEcho() *echo.Echo {
 		Router: echo.NewRouter(echo.RouterConfig{
 			UnescapePathParamValues: true,
 		}),
+		// Since echo v5.3.0 groups implicitly register 404 routes when middleware
+		// is added. Our route setup creates multiple groups with the same prefix
+		// (e.g. rate-limit subgroups of /api/v1), which would panic as duplicates.
+		NoGroupAutoRegister404Routes: true,
+		JSONSerializer:               jsonSerializer{},
 	})
 
-	e.Logger = log.NewEchoLogger(config.LogEnabled.GetBool(), config.LogHTTP.GetString(), config.LogFormat.GetString())
+	e.IPExtractor = newIPExtractor(config.ServiceIPExtractionMethod.GetString(), config.ServiceTrustedProxies.GetString())
+
+	e.Logger = log.NewEchoLogger(config.LogEnabled.GetBool(), config.LogHTTP.GetString(), config.LogHTTPLevel.GetString(), config.LogFormat.GetString())
+
+	// First middleware in the chain so every request has an ID — reuses the
+	// X-Request-Id header from a proxy or generates one — and everything
+	// downstream (logging, audit) sees the same value.
+	e.Use(middleware.RequestID())
 
 	// Logger
 	if config.LogEnabled.GetBool() && config.LogHTTP.GetString() != "off" {
-		httpLogger := log.NewHTTPLogger(config.LogEnabled.GetBool(), config.LogHTTP.GetString(), config.LogFormat.GetString())
-		e.Use(middleware.RequestLoggerWithConfig(middleware.RequestLoggerConfig{
-			LogStatus:   true,
-			LogURI:      true,
-			LogMethod:   true,
-			LogLatency:  true,
-			LogRemoteIP: true,
-			HandleError: true,
-			LogValuesFunc: func(_ *echo.Context, v middleware.RequestLoggerValues) error {
-				if v.Error == nil {
-					httpLogger.LogAttrs(context.Background(), slog.LevelInfo, "",
-						slog.String("remote_ip", v.RemoteIP),
-						slog.String("method", v.Method),
-						slog.String("uri", v.URI),
-						slog.Int("status", v.Status),
-						slog.Duration("latency", v.Latency),
-					)
-				} else {
-					httpLogger.LogAttrs(context.Background(), slog.LevelError, "",
-						slog.String("remote_ip", v.RemoteIP),
-						slog.String("method", v.Method),
-						slog.String("uri", v.URI),
-						slog.Int("status", v.Status),
-						slog.Duration("latency", v.Latency),
-						slog.String("err", v.Error.Error()),
-					)
-				}
-				return nil
-			},
-		}))
+		httpLogger := log.NewHTTPLogger(config.LogEnabled.GetBool(), config.LogHTTP.GetString(), config.LogHTTPLevel.GetString(), config.LogFormat.GetString())
+		e.Use(httpRequestLogger(httpLogger))
 	}
 
 	// panic recover
 	e.Use(middleware.Recover())
 
+	// Normalize PHP-style `foo[]=...` query params to `foo=...` before any
+	// handler binds them. Runs globally so both /api/v1 and /api/v2 benefit.
+	e.Use(vmiddleware.NormalizeArrayParams())
+
+	if config.AuditEnabled.GetBool() {
+		e.Use(vmiddleware.RequestMeta())
+	}
+
 	setupSentry(e)
+
+	e.Binder = &bodyBinder{}
 
 	// Validation
 	e.Validator = &CustomValidator{}
@@ -200,21 +215,39 @@ func setupSentry(e *echo.Echo) {
 	}))
 }
 
-// RegisterRoutes registers all routes for the application
-func RegisterRoutes(e *echo.Echo) {
+// RegisterRoutes registers all routes for the application.
+// The MCP module is returned with its tools unbuilt: building them costs too much for tests, which register routes per request.
+func RegisterRoutes(e *echo.Echo) *mcpmodule.Module {
+
+	// One instance keeps every BasicAuth route on the same failure budget.
+	noAuthRateLimit := unauthRateLimit()
+	refreshRateLimit := tokenRefreshRateLimit()
+	basicAuthRateLimit := basicAuthRateLimit()
 
 	if config.ServiceEnableCaldav.GetBool() {
 		// Caldav routes
 		wkg := e.Group("/.well-known")
-		wkg.Use(middleware.BasicAuth(caldav.BasicAuth))
-		wkg.Any("/caldav", caldav.PrincipalHandler)
-		wkg.Any("/caldav/", caldav.PrincipalHandler)
+		// Reserve the failure budget before bcrypt runs.
+		wkg.Use(basicAuthRateLimit)
 		c := e.Group("/dav")
-		registerCalDavRoutes(c)
+		c.Use(basicAuthRateLimit)
+		caldav.RegisterRoutes(c, wkg)
 	}
 
+	// Feeds routes (Atom feed for user notifications)
+	f := e.Group("/feeds")
+	f.Use(basicAuthRateLimit)
+	f.Use(middleware.BasicAuth(feeds.BasicAuth))
+	f.GET("/notifications.atom", feeds.NotificationsAtomFeed)
+
+	e.GET("/.well-known/change-password", ChangePasswordRedirect)
+
 	// healthcheck
-	e.GET("/health", HealthcheckHandler)
+	var healthMiddleware []echo.MiddlewareFunc
+	if auth := healthBasicAuth(); auth != nil {
+		healthMiddleware = append(healthMiddleware, auth)
+	}
+	e.GET("/health", HealthcheckHandler, healthMiddleware...)
 
 	setupStaticFrontendFilesHandler(e)
 
@@ -231,24 +264,35 @@ func RegisterRoutes(e *echo.Echo) {
 				return matchCORSOrigin(origin, allowedOrigins)
 			},
 			AllowCredentials: true,
+			ExposeHeaders:    []string{echo.HeaderRetryAfter},
 			MaxAge:           config.CorsMaxAge.GetInt(),
 			Skipper: func(context *echo.Context) bool {
 				// Since it is not possible to register this middleware just for the api group,
 				// we just disable it when for caldav requests.
 				// Caldav requires OPTIONS requests to be answered in a specific manner,
-				// not doing this would break the caldav implementation
-				return strings.HasPrefix(context.Path(), "/dav")
+				// not doing this would break the caldav implementation.
+				// Feed readers are server-side and don't need CORS either.
+				p := context.Path()
+				return strings.HasPrefix(p, "/dav") || strings.HasPrefix(p, "/feeds")
 			},
 		}))
 	}
 
 	// API Routes
 	a := e.Group("/api/v1")
-	registerAPIRoutes(a)
+	registerAPIRoutes(a, noAuthRateLimit, refreshRateLimit)
+	setupPprof(e)
+
+	// /api/v2 — Huma-backed API, scaffolded alongside /api/v1.
+	a2 := e.Group(apiv2.GroupPrefix)
+	// Share the BasicAuth failure budget with CalDAV and feeds.
+	a2.Use(pathScoped(func(p string) bool { return p == "/api/v2/notifications.atom" }, basicAuthRateLimit))
+	mcp := registerAPIRoutesV2(e, a2, noAuthRateLimit, refreshRateLimit)
 
 	// Collect routes for API token permissions
 	// In Echo v5, we collect routes after registration using e.Router().Routes()
 	collectRoutesForAPITokens(e)
+	return mcp
 }
 
 // unauthenticatedAPIPaths contains paths that don't require JWT authentication
@@ -258,14 +302,52 @@ var unauthenticatedAPIPaths = map[string]bool{
 	"/api/v1/user/password/reset":            true,
 	"/api/v1/user/confirm":                   true,
 	"/api/v1/login":                          true,
-	"/api/v1/user/token/refresh":             true,
+	auth.RefreshTokenPathV1:                  true,
 	"/api/v1/auth/openid/:provider/callback": true,
 	"/api/v1/test/:table":                    true,
 	"/api/v1/info":                           true,
 	"/api/v1/shares/:share/auth":             true,
 	"/api/v1/docs.json":                      true,
 	"/api/v1/docs":                           true,
+	"/api/v1/docs/redoc.standalone.js":       true,
 	"/api/v1/metrics":                        true,
+	"/api/v1/oauth/token":                    true,
+
+	"/api/v2/openapi.json":              true,
+	"/api/v2/openapi.yaml":              true,
+	"/api/v2/openapi-3.0.json":          true,
+	"/api/v2/openapi-3.0.yaml":          true,
+	"/api/v2/docs":                      true,
+	"/api/v2/docs/scalar.standalone.js": true,
+	"/api/v2/schemas/:schema":           true,
+	"/api/v2/info":                      true,
+
+	"/api/v2/register":                       true,
+	"/api/v2/invite-links/check":             true,
+	"/api/v2/user/password/token":            true,
+	"/api/v2/user/password/reset":            true,
+	"/api/v2/user/confirm":                   true,
+	"/api/v2/shares/:share/auth":             true,
+	"/api/v2/oauth/token":                    true,
+	"/api/v2/login":                          true,
+	auth.RefreshTokenPathV2:                  true,
+	"/api/v2/auth/openid/:provider/callback": true,
+
+	// Testing endpoints authenticate with the testing token via a custom
+	// Authorization header, not a JWT; mounted only when that token is set.
+	"/api/v2/test/all":    true,
+	"/api/v2/test/:table": true,
+
+	// Public infra healthcheck (a Huma op that opts out of the global auth).
+	"/api/v2/health": true,
+
+	// Atom feed (a Huma op) authenticates itself with HTTP Basic auth (a
+	// feeds-scoped API token), like its /feeds counterpart, not a JWT.
+	"/api/v2/notifications.atom": true,
+
+	// WebSocket upgrade (a raw echo route — OpenAPI can't model WebSockets);
+	// it authenticates via its first message, so the upgrade needs no JWT.
+	"/api/v2/ws": true,
 }
 
 // collectRoutesForAPITokens collects all routes for API token permission checking.
@@ -275,7 +357,7 @@ func collectRoutesForAPITokens(e *echo.Echo) {
 	log.Debugf("Collecting %d routes for API token usage", len(routeList))
 	for _, route := range routeList {
 		// Only process API routes
-		if !strings.HasPrefix(route.Path, "/api/v1") {
+		if !strings.HasPrefix(route.Path, "/api/v1") && !strings.HasPrefix(route.Path, "/api/v2") {
 			continue
 		}
 
@@ -286,18 +368,152 @@ func collectRoutesForAPITokens(e *echo.Echo) {
 	}
 }
 
-func registerAPIRoutes(a *echo.Group) {
+// noStoreCacheControl returns middleware that sets `Cache-Control: no-store`
+// on all responses. Without this, browsers may heuristically cache JSON
+// responses which causes stale data (e.g. newly team-shared projects not
+// appearing until a hard refresh). Applied to both /api/v1 and /api/v2.
+func noStoreCacheControl() echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c *echo.Context) error {
+			c.Response().Header().Set("Cache-Control", "no-store")
+			return next(c)
+		}
+	}
+}
+
+// Cross-site <form>s skip CORS preflight (GHSA-frf4-3prf-3vch); RFC 6749 requires them on the token endpoint.
+var formBodyAllowedPaths = map[string]bool{
+	"/api/v1/oauth/token": true,
+	"/api/v2/oauth/token": true,
+}
+
+func rejectFormBodies() echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c *echo.Context) error {
+			mediaType, _, _ := mime.ParseMediaType(c.Request().Header.Get(echo.HeaderContentType))
+			if mediaType == echo.MIMEApplicationForm && !formBodyAllowedPaths[c.Path()] {
+				return echo.NewHTTPError(http.StatusUnsupportedMediaType, "application/x-www-form-urlencoded bodies are not accepted")
+			}
+			return next(c)
+		}
+	}
+}
+
+// match receives the matched echo route template, not the request URL.
+// v2 can't use an Echo sub-group here: that would split the Huma API and drop
+// the scoped ops from the OpenAPI spec.
+func pathScoped(match func(string) bool, mw echo.MiddlewareFunc) echo.MiddlewareFunc {
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		scoped := mw(next)
+		return func(c *echo.Context) error {
+			if match(c.Path()) {
+				return scoped(c)
+			}
+			return next(c)
+		}
+	}
+}
+
+type pathSet map[string]bool
+
+func (s pathSet) has(p string) bool { return s[p] }
+
+// Panics on a path that isn't JWT-exempt: such an entry is a typo, and a typo
+// here silently means no rate limit at all.
+func unauthenticatedPathSet(paths ...string) pathSet {
+	s := make(pathSet, len(paths))
+	for _, p := range paths {
+		if !unauthenticatedAPIPaths[p] {
+			panic("rate limited path " + p + " is not in unauthenticatedAPIPaths")
+		}
+		s[p] = true
+	}
+	return s
+}
+
+// The v2 counterparts of v1's unauthenticated route group - credential
+// endpoints only, never the docs/info/health ones.
+var v2CredentialPaths = unauthenticatedPathSet(
+	"/api/v2/invite-links/check",
+	"/api/v2/register",
+	"/api/v2/user/password/token",
+	"/api/v2/user/password/reset",
+	"/api/v2/user/confirm",
+	"/api/v2/login",
+	"/api/v2/auth/openid/:provider/callback",
+	"/api/v2/shares/:share/auth",
+)
+
+var v2SessionRenewalPaths = unauthenticatedPathSet(
+	auth.RefreshTokenPathV2,
+	"/api/v2/oauth/token",
+)
+
+const v2AdminPathPrefix = "/api/v2/admin"
+
+// gateV2AdminRoutes reuses v1's RequireFeature/RequireInstanceAdmin gate, both
+// of which 404 on failure.
+func gateV2AdminRoutes() echo.MiddlewareFunc {
+	feature := RequireFeature(license.FeatureAdminPanel)
+	admin := RequireInstanceAdmin()
+	invites := pathScoped(func(p string) bool {
+		return p == v2AdminPathPrefix+"/teams" || p == v2AdminPathPrefix+"/invite-links" || strings.HasPrefix(p, v2AdminPathPrefix+"/invite-links/")
+	}, RequireFeature(license.FeatureUserInvites))
+	return pathScoped(
+		func(p string) bool { return strings.HasPrefix(p, v2AdminPathPrefix) },
+		func(next echo.HandlerFunc) echo.HandlerFunc { return feature(admin(invites(next))) },
+	)
+}
+
+// registerAPIRoutesV2 wires the /api/v2 Echo group. Token middleware is
+// attached before any route so Huma's spec and Scalar docs share the
+// resource handlers' stack; unauthenticatedAPIPaths keeps them public.
+func registerAPIRoutesV2(e *echo.Echo, a *echo.Group, noAuthRateLimit, refreshRateLimit echo.MiddlewareFunc) *mcpmodule.Module {
+	a.Use(rejectFormBodies())
+	a.Use(noStoreCacheControl())
+	a.Use(SetupTokenMiddleware())
+	a.Use(pathScoped(v2SessionRenewalPaths.has, refreshRateLimit))
+	a.Use(pathScoped(v2CredentialPaths.has, noAuthRateLimit))
+	// Match the authenticated v1 group: rate limiting and route metrics
+	// apply to v2 resource endpoints too.
+	setupRateLimit(a, config.RateLimitKind.GetString())
+	setupMetricsMiddleware(a)
+	// Must come after rate limiting: the gate does a per-request admin DB read,
+	// so an unauthenticated flood to /api/v2/admin/* would otherwise be unbounded.
+	a.Use(gateV2AdminRoutes())
+	if auth := healthBasicAuth(); auth != nil {
+		a.Use(pathScoped(func(p string) bool { return p == "/api/v2/health" }, auth))
+	}
+
+	api := apiv2.NewAPI(e, a)
+
+	// Scalar docs UI — embedded, no CDN. See pkg/routes/api/v2/docs.go.
+	a.GET("/docs", apiv2.ScalarUI)
+	a.GET("/docs/scalar.standalone.js", apiv2.ScalarJS)
+
+	// WebSockets can't be modeled in OpenAPI and Huma has no WS support, so the
+	// upgrade endpoint stays a raw echo route (outside the Huma spec). It
+	// authenticates via its first message, so unauthenticatedAPIPaths exempts it
+	// from the group's JWT middleware. Health and the Atom feed are Huma ops and
+	// self-register via init()/RegisterAll.
+	a.GET("/ws", ws.UpgradeHandler, noAuthRateLimit)
+
+	// Resources self-register via init(); RegisterAll runs them all + AutoPatch.
+	apiv2.RegisterAll(api)
+	m := mcpmodule.New(api, corsOriginAllowed)
+	m.Register(a)
+	apiv2.RegisterMCPInfo(api, m.ConnectionInfo)
+	return m
+}
+
+func registerAPIRoutes(a *echo.Group, noAuthRateLimit, refreshRateLimit echo.MiddlewareFunc) {
 
 	// Prevent browsers from caching API responses. Without an explicit
 	// Cache-Control header browsers may heuristically cache JSON responses
 	// which causes stale data (e.g. newly team-shared projects not appearing
 	// until a hard refresh).
-	a.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(c *echo.Context) error {
-			c.Response().Header().Set("Cache-Control", "no-store")
-			return next(c)
-		}
-	})
+	a.Use(noStoreCacheControl())
+	a.Use(rejectFormBodies())
 
 	// This is the group with no auth
 	// It is its own group to be able to rate limit this based on different heuristics
@@ -307,18 +523,17 @@ func registerAPIRoutes(a *echo.Group) {
 	// Docs
 	n.GET("/docs.json", apiv1.DocsJSON)
 	n.GET("/docs", apiv1.RedocUI)
+	n.GET("/docs/redoc.standalone.js", apiv1.RedocJS)
+
+	// WebSocket (auth happens after upgrade via first message)
+	n.GET("/ws", ws.UpgradeHandler, noAuthRateLimit)
 
 	// Prometheus endpoint
 	setupMetrics(n)
 
 	// Separate route for unauthenticated routes to enable rate limits for it
 	ur := a.Group("")
-	rate := limiter.Rate{
-		Period: 60 * time.Second,
-		Limit:  config.RateLimitNoAuthRoutesLimit.GetInt64(),
-	}
-	rateLimiter := createRateLimiter(rate)
-	ur.Use(RateLimit(rateLimiter, "ip"))
+	ur.Use(noAuthRateLimit)
 
 	if config.AuthLocalEnabled.GetBool() {
 		ur.POST("/register", apiv1.RegisterUser)
@@ -331,16 +546,24 @@ func registerAPIRoutes(a *echo.Group) {
 		ur.POST("/login", apiv1.Login)
 	}
 
-	// Refresh token endpoint — unauthenticated because it uses the refresh
-	// token cookie instead of a JWT bearer token.
-	ur.POST("/user/token/refresh", apiv1.RefreshToken)
-
 	if config.AuthOpenIDEnabled.GetBool() {
 		ur.POST("/auth/openid/:provider/callback", openid.HandleCallback)
 	}
 
+	tr := a.Group("")
+	tr.Use(refreshRateLimit)
+
+	// Refresh token endpoint — unauthenticated because it uses the refresh
+	// token cookie instead of a JWT bearer token.
+	tr.POST("/user/token/refresh", apiv1.RefreshToken)
+
+	// OAuth 2.0 token endpoint — unauthenticated because it validates
+	// credentials (authorization code or refresh token) itself.
+	tr.POST("/oauth/token", oauth2server.HandleToken)
+
 	// Testing
 	if config.ServiceTestingtoken.GetString() != "" {
+		n.DELETE("/test/all", apiv1.HandleTestingTruncateAll)
 		n.PATCH("/test/:table", apiv1.HandleTesting)
 	}
 
@@ -364,6 +587,9 @@ func registerAPIRoutes(a *echo.Group) {
 	a.GET("/token/test", apiv1.TestToken)
 	a.POST("/token/test", apiv1.CheckToken)
 	a.GET("/routes", models.GetAvailableAPIRoutesForToken)
+
+	// OAuth 2.0 authorize endpoint — requires authentication.
+	a.POST("/oauth/authorize", oauth2server.HandleAuthorize)
 
 	// Avatar endpoint
 	a.GET("/avatar/:username", apiv1.GetAvatar)
@@ -397,6 +623,15 @@ func registerAPIRoutes(a *echo.Group) {
 	u.GET("/sessions", sessionProvider.ReadAllWeb)
 	u.DELETE("/sessions/:session", sessionProvider.DeleteWeb)
 
+	// User-level webhooks
+	if config.WebhooksEnabled.GetBool() {
+		u.GET("/settings/webhooks", apiv1.GetUserWebhooks)
+		u.GET("/settings/webhooks/events", apiv1.GetUserDirectedWebhookEvents)
+		u.PUT("/settings/webhooks", apiv1.CreateUserWebhook)
+		u.POST("/settings/webhooks/:webhook", apiv1.UpdateUserWebhook)
+		u.DELETE("/settings/webhooks/:webhook", apiv1.DeleteUserWebhook)
+	}
+
 	if config.ServiceEnableTotp.GetBool() {
 		u.GET("/settings/totp", apiv1.UserTOTP)
 		u.POST("/settings/totp/enroll", apiv1.UserTOTPEnroll)
@@ -411,6 +646,18 @@ func registerAPIRoutes(a *echo.Group) {
 		u.POST("/deletion/confirm", apiv1.UserConfirmDeletion)
 		u.POST("/deletion/cancel", apiv1.UserCancelDeletion)
 	}
+
+	// Bot users
+	botHandler := &handler.WebHandler{
+		EmptyStruct: func() handler.CObject {
+			return &models.BotUser{}
+		},
+	}
+	u.PUT("/bots", botHandler.CreateWeb)
+	u.GET("/bots", botHandler.ReadAllWeb)
+	u.GET("/bots/:bot", botHandler.ReadOneWeb)
+	u.POST("/bots/:bot", botHandler.UpdateWeb)
+	u.DELETE("/bots/:bot", botHandler.DeleteWeb)
 
 	projectHandler := &handler.WebHandler{
 		EmptyStruct: func() handler.CObject {
@@ -468,6 +715,7 @@ func registerAPIRoutes(a *echo.Group) {
 	}
 	a.PUT("/projects/:project/tasks", taskHandler.CreateWeb)
 	a.GET("/tasks/:projecttask", taskHandler.ReadOneWeb)
+	a.GET("/projects/:project/tasks/by-index/:index", taskHandler.ReadOneWeb, ResolveProjectIdentifier())
 	a.GET("/tasks", taskCollectionHandler.ReadAllWeb)
 	a.DELETE("/tasks/:projecttask", taskHandler.DeleteWeb)
 	a.POST("/tasks/:projecttask", taskHandler.UpdateWeb)
@@ -645,6 +893,7 @@ func registerAPIRoutes(a *echo.Group) {
 	a.GET("/notifications", notificationHandler.ReadAllWeb)
 	a.POST("/notifications/:notificationid", notificationHandler.UpdateWeb)
 	a.POST("/notifications", apiv1.MarkAllNotificationsAsRead)
+	a.DELETE("/notifications", notificationHandler.DeleteWeb)
 
 	// Migrations
 	m := a.Group("/migration")
@@ -729,6 +978,29 @@ func registerAPIRoutes(a *echo.Group) {
 	}
 	a.POST("/projects/:project/views/:view/buckets/:bucket/tasks", taskBucketProvider.UpdateWeb)
 
+	admin := a.Group("/admin",
+		RequireFeature(license.FeatureAdminPanel),
+		RequireInstanceAdmin(),
+	)
+	adminProjectListHandler := &handler.WebHandler{
+		EmptyStruct: func() handler.CObject {
+			return &models.AdminProjectList{}
+		},
+	}
+	adminUserListHandler := &handler.WebHandler{
+		EmptyStruct: func() handler.CObject {
+			return &adminapi.UserList{}
+		},
+	}
+	admin.GET("/overview", adminapi.GetOverview)
+	admin.GET("/users", adminUserListHandler.ReadAllWeb)
+	admin.POST("/users", adminapi.CreateUser)
+	admin.PATCH("/users/:id/admin", adminapi.PatchAdmin)
+	admin.PATCH("/users/:id/status", adminapi.PatchStatus)
+	admin.DELETE("/users/:id", adminapi.DeleteUser)
+	admin.GET("/projects", adminProjectListHandler.ReadAllWeb)
+	admin.PATCH("/projects/:id/owner", adminapi.PatchProjectOwner)
+
 	// Plugin routes
 	if config.PluginsEnabled.GetBool() {
 		// Authenticated plugin routes
@@ -745,7 +1017,7 @@ func registerMigrations(m *echo.Group) {
 	// Todoist
 	if config.MigrationTodoistEnable.GetBool() {
 		todoistMigrationHandler := &migrationHandler.MigrationWeb{
-			MigrationStruct: func() migration.Migrator {
+			MigrationStruct: func() migration.OAuthMigrator {
 				return &todoist.Migration{}
 			},
 		}
@@ -755,7 +1027,7 @@ func registerMigrations(m *echo.Group) {
 	// Trello
 	if config.MigrationTrelloEnable.GetBool() {
 		trelloMigrationHandler := &migrationHandler.MigrationWeb{
-			MigrationStruct: func() migration.Migrator {
+			MigrationStruct: func() migration.OAuthMigrator {
 				return &trello.Migration{}
 			},
 		}
@@ -765,7 +1037,7 @@ func registerMigrations(m *echo.Group) {
 	// Microsoft Todo
 	if config.MigrationMicrosoftTodoEnable.GetBool() {
 		microsoftTodoMigrationHandler := &migrationHandler.MigrationWeb{
-			MigrationStruct: func() migration.Migrator {
+			MigrationStruct: func() migration.OAuthMigrator {
 				return &microsofttodo.Migration{}
 			},
 		}
@@ -787,20 +1059,81 @@ func registerMigrations(m *echo.Group) {
 		},
 	}
 	tickTickFileMigrator.RegisterRoutes(m)
+
+	// WeKan File Migrator
+	wekanFileMigrator := migrationHandler.FileMigratorWeb{
+		MigrationStruct: func() migration.FileMigrator {
+			return &wekan.Migrator{}
+		},
+	}
+	wekanFileMigrator.RegisterRoutes(m)
+
+	// CSV File Migrator (always enabled - generic import)
+	csvFileMigrator := &csvmigrator.MigratorWeb{}
+	csvFileMigrator.RegisterRoutes(m)
 }
 
-func registerCalDavRoutes(c *echo.Group) {
+// Never the raw URI: share hashes ride in the path and reset/confirm tokens in the query.
+func httpRequestLogger(httpLogger *slog.Logger) echo.MiddlewareFunc {
+	return middleware.RequestLoggerWithConfig(middleware.RequestLoggerConfig{
+		LogStatus:    true,
+		LogMethod:    true,
+		LogLatency:   true,
+		LogRemoteIP:  true,
+		LogUserAgent: true,
+		HandleError:  true,
+		LogValuesFunc: func(c *echo.Context, v middleware.RequestLoggerValues) error {
+			route := c.Path()
+			if asset, ok := c.Get(staticAssetLogPathKey).(string); ok && route == "" {
+				route = asset
+			}
+			attrs := []slog.Attr{
+				slog.String("remote_ip", v.RemoteIP),
+				slog.String("method", v.Method),
+				slog.String("route", route),
+				slog.Int("status", v.Status),
+				slog.Duration("latency", v.Latency),
+				slog.String("user_agent", v.UserAgent),
+				slog.String("auth", requestAuthKind(c)),
+			}
+			if v.Error != nil {
+				attrs = append(attrs, slog.String("err", v.Error.Error()))
+			}
+			httpLogger.LogAttrs(context.Background(), httpLogLevel(v.Status), "", attrs...)
+			return nil
+		},
+	})
+}
 
-	// Basic auth middleware
-	c.Use(middleware.BasicAuth(caldav.BasicAuth))
+// Lets operators tell browser sessions, API automation and MCP clients apart.
+func requestAuthKind(c *echo.Context) string {
+	if c.Path() == mcpmodule.RoutePrefix || mcpmodule.IsLoopback(c.Request().Context()) {
+		return "mcp"
+	}
+	if c.Get("api_token") != nil {
+		return "api_token"
+	}
+	if c.Get("userBasicAuth") != nil {
+		return "caldav"
+	}
+	if token, ok := c.Get("user").(*jwt.Token); ok {
+		if auth.IsUserToken(token) {
+			return "session"
+		}
+		return "link_share"
+	}
+	return "none"
+}
 
-	// THIS is the entry point for caldav clients, otherwise projects will show up double
-	c.Any("", caldav.EntryHandler)
-	c.Any("/", caldav.EntryHandler)
-	c.Any("/principals/*/", caldav.PrincipalHandler)
-	c.Any("/projects", caldav.ProjectHandler)
-	c.Any("/projects/", caldav.ProjectHandler)
-	c.Any("/projects/:project", caldav.ProjectHandler)
-	c.Any("/projects/:project/", caldav.ProjectHandler)
-	c.Any("/projects/:project/:task", caldav.TaskHandler) // Mostly used for editing
+// Level by status so log.httplevel can filter successful requests out
+// while keeping failed ones.
+func httpLogLevel(status int) slog.Level {
+	switch {
+	case status >= 500:
+		return slog.LevelError
+	case status >= 400:
+		return slog.LevelWarn
+	default:
+		return slog.LevelInfo
+	}
 }

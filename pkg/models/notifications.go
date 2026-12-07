@@ -17,8 +17,8 @@
 package models
 
 import (
+	"context"
 	"fmt"
-	"net/url"
 	"sort"
 	"strconv"
 	"time"
@@ -26,38 +26,63 @@ import (
 	"code.vikunja.io/api/pkg/config"
 	"code.vikunja.io/api/pkg/db"
 	"code.vikunja.io/api/pkg/i18n"
+	"code.vikunja.io/api/pkg/mail"
+	"code.vikunja.io/api/pkg/modules/avatar"
 	"code.vikunja.io/api/pkg/notifications"
 	"code.vikunja.io/api/pkg/user"
 	"code.vikunja.io/api/pkg/utils"
 )
 
+func init() {
+	notifications.Register(func() notifications.PersistedNotification { return &ReminderDueNotification{} })
+	notifications.Register(func() notifications.PersistedNotification { return &TaskCommentNotification{} })
+	notifications.Register(func() notifications.PersistedNotification { return &TaskAssignedNotification{} })
+	notifications.Register(func() notifications.PersistedNotification { return &TaskDeletedNotification{} })
+	notifications.Register(func() notifications.PersistedNotification { return &TaskCreatedNotification{} })
+	notifications.Register(func() notifications.PersistedNotification { return &ProjectCreatedNotification{} })
+	notifications.Register(func() notifications.PersistedNotification { return &TeamMemberAddedNotification{} })
+	notifications.Register(func() notifications.PersistedNotification { return &UserMentionedInTaskNotification{} })
+}
+
+// getDoerAvatarDataURI returns the avatar data URI for a user, for use in email headers.
+func getDoerAvatarDataURI(doer *user.User) string {
+	provider := avatar.GetProvider(doer)
+	dataURI, err := provider.AsDataURI(context.Background(), doer, 20)
+	if err != nil {
+		return ""
+	}
+	return dataURI
+}
+
 // getThreadID generates a Message-ID format thread ID for a task
 func getThreadID(taskID int64) string {
-	domain := "vikunja"
-	publicURL := config.ServicePublicURL.GetString()
-	if publicURL != "" {
-		if parsedURL, err := url.Parse(publicURL); err == nil && parsedURL.Hostname() != "" {
-			domain = parsedURL.Hostname()
-		}
-	}
-	return fmt.Sprintf("<task-%d@%s>", taskID, domain)
+	return fmt.Sprintf("<task-%d@%s>", taskID, mail.GetMailDomain())
 }
 
 // ReminderDueNotification represents a ReminderDueNotification notification
 type ReminderDueNotification struct {
-	User    *user.User `json:"user,omitempty"`
-	Task    *Task      `json:"task"`
-	Project *Project   `json:"project"`
+	User         *user.User    `json:"user,omitempty"`
+	Task         *Task         `json:"task"`
+	Project      *Project      `json:"project"`
+	TaskReminder *TaskReminder `json:"reminder"`
+}
+
+// ToTitle returns the translated one-line title for ReminderDueNotification
+func (n *ReminderDueNotification) ToTitle(lang string) string {
+	return i18n.T(lang, "notifications.task.reminder.subject", n.Task.Title, n.Project.Title)
 }
 
 // ToMail returns the mail notification for ReminderDueNotification
 func (n *ReminderDueNotification) ToMail(lang string) *notifications.Mail {
+	if !config.ServiceEnableEmailReminders.GetBool() || n.User == nil || !n.User.EmailRemindersEnabled {
+		return nil
+	}
+
 	return notifications.NewMail().
 		IncludeLinkToSettings(lang).
 		To(n.User.Email).
-		Subject(i18n.T(lang, "notifications.task.reminder.subject", n.Task.Title, n.Project.Title)).
 		Greeting(i18n.T(lang, "notifications.greeting", n.User.GetName())).
-		Line(i18n.T(lang, "notifications.task.reminder.message", n.Task.Title, n.Project.Title)).
+		Line(i18n.T(lang, "notifications.task.reminder.message", notifications.EscapeMarkdown(n.Task.Title), notifications.EscapeMarkdown(n.Project.Title))).
 		Action(i18n.T(lang, "notifications.common.actions.open_task"), config.ServicePublicURL.GetString()+"tasks/"+strconv.FormatInt(n.Task.ID, 10)).
 		Line(i18n.T(lang, "notifications.common.have_nice_day"))
 }
@@ -86,10 +111,19 @@ type TaskCommentNotification struct {
 	Task      *Task        `json:"task"`
 	Comment   *TaskComment `json:"comment"`
 	Mentioned bool         `json:"mentioned"`
+	Project   *Project     `json:"project"`
 }
 
 func (n *TaskCommentNotification) SubjectID() int64 {
 	return n.Comment.ID
+}
+
+// ToTitle returns the translated one-line title for TaskCommentNotification
+func (n *TaskCommentNotification) ToTitle(lang string) string {
+	if n.Mentioned {
+		return i18n.T(lang, "notifications.task.comment.mentioned_subject", n.Doer.GetName(), n.Task.Title, n.Task.GetFullIdentifier())
+	}
+	return i18n.T(lang, "notifications.task.comment.subject", n.Task.Title, n.Task.GetFullIdentifier())
 }
 
 // ToMail returns the mail notification for TaskCommentNotification
@@ -99,19 +133,31 @@ func (n *TaskCommentNotification) ToMail(lang string) *notifications.Mail {
 	formattedComment := formatMentionsForEmail(s, n.Comment.Comment)
 
 	mail := notifications.NewMail().
-		From(n.Doer.GetNameAndFromEmail()).
-		Subject(i18n.T(lang, "notifications.task.comment.subject", n.Task.Title))
+		Conversational().
+		From(n.Doer.GetNameAndFromEmail())
 
+	// Add header line
+	action := i18n.T(lang, "notifications.common.actions.left_comment", n.Doer.GetName())
 	if n.Mentioned {
-		mail.
-			Line(i18n.T(lang, "notifications.task.comment.mentioned_message", n.Doer.GetName())).
-			Subject(i18n.T(lang, "notifications.task.comment.mentioned_subject", n.Doer.GetName(), n.Task.Title))
+		action = i18n.T(lang, "notifications.common.actions.mentioned_you_comment", n.Doer.GetName())
 	}
 
+	headerLine := notifications.CreateConversationalHeader(
+		getDoerAvatarDataURI(n.Doer),
+		action,
+		n.Task.GetFrontendURL(),
+		n.Project.Title,
+		n.Task.GetFullIdentifier(),
+		n.Task.Title,
+	)
+	mail.HeaderLine(headerLine)
+
+	// Add the actual comment content wrapped in a div for consistent spacing
 	mail.HTML(formattedComment)
 
 	return mail.
-		Action(i18n.T(lang, "notifications.common.actions.open_task"), n.Task.GetFrontendURL())
+		Action(i18n.T(lang, "notifications.common.actions.open_task"), n.Task.GetFrontendURL()).
+		IncludeLinkToSettings(lang)
 }
 
 // ToDB returns the TaskCommentNotification notification in a format which can be saved in the db
@@ -135,29 +181,49 @@ type TaskAssignedNotification struct {
 	Task     *Task      `json:"task"`
 	Assignee *user.User `json:"assignee"`
 	Target   *user.User `json:"-"`
+	Project  *Project   `json:"project"`
+}
+
+// ToTitle returns the translated one-line title for TaskAssignedNotification
+func (n *TaskAssignedNotification) ToTitle(lang string) string {
+	if n.Target.ID == n.Assignee.ID {
+		return i18n.T(lang, "notifications.task.assigned.subject_to_assignee", n.Task.Title, n.Task.GetFullIdentifier())
+	}
+	if n.Doer.ID == n.Assignee.ID {
+		return i18n.T(lang, "notifications.task.assigned.subject_to_others_self", n.Task.Title, n.Task.GetFullIdentifier(), n.Doer.GetName())
+	}
+	return i18n.T(lang, "notifications.task.assigned.subject_to_others", n.Task.Title, n.Task.GetFullIdentifier(), n.Assignee.GetName())
 }
 
 // ToMail returns the mail notification for TaskAssignedNotification
 func (n *TaskAssignedNotification) ToMail(lang string) *notifications.Mail {
 	if n.Target.ID == n.Assignee.ID {
+		// Notification to the assignee
 		return notifications.NewMail().
-			Subject(i18n.T(lang, "notifications.task.assigned.subject_to_assignee", n.Task.Title, n.Task.GetFullIdentifier())).
-			Line(i18n.T(lang, "notifications.task.assigned.message_to_assignee", n.Doer.GetName(), n.Task.Title)).
-			Action(i18n.T(lang, "notifications.common.actions.open_task"), n.Task.GetFrontendURL())
+			From(n.Doer.GetNameAndFromEmail()).
+			Greeting(i18n.T(lang, "notifications.greeting", n.Target.GetName())).
+			Line(i18n.T(lang, "notifications.task.assigned.message_to_assignee", notifications.EscapeMarkdown(n.Doer.GetName()), notifications.EscapeMarkdown(n.Task.Title))).
+			Action(i18n.T(lang, "notifications.common.actions.open_task"), n.Task.GetFrontendURL()).
+			IncludeLinkToSettings(lang)
 	}
 
 	// Check if the doer assigned the task to themselves
 	if n.Doer.ID == n.Assignee.ID {
 		return notifications.NewMail().
-			Subject(i18n.T(lang, "notifications.task.assigned.subject_to_others_self", n.Task.Title, n.Task.GetFullIdentifier(), n.Doer.GetName())).
-			Line(i18n.T(lang, "notifications.task.assigned.message_to_others_self", n.Doer.GetName())).
-			Action(i18n.T(lang, "notifications.common.actions.open_task"), n.Task.GetFrontendURL())
+			From(n.Doer.GetNameAndFromEmail()).
+			Greeting(i18n.T(lang, "notifications.greeting", n.Target.GetName())).
+			Line(i18n.T(lang, "notifications.task.assigned.message_to_others_self", notifications.EscapeMarkdown(n.Doer.GetName()))).
+			Action(i18n.T(lang, "notifications.common.actions.open_task"), n.Task.GetFrontendURL()).
+			IncludeLinkToSettings(lang)
 	}
 
+	// Notification to others about assignment
 	return notifications.NewMail().
-		Subject(i18n.T(lang, "notifications.task.assigned.subject_to_others", n.Task.Title, n.Task.GetFullIdentifier(), n.Assignee.GetName())).
-		Line(i18n.T(lang, "notifications.task.assigned.message_to_others", n.Doer.GetName(), n.Assignee.GetName())).
-		Action(i18n.T(lang, "notifications.common.actions.open_task"), n.Task.GetFrontendURL())
+		From(n.Doer.GetNameAndFromEmail()).
+		Greeting(i18n.T(lang, "notifications.greeting", n.Target.GetName())).
+		Line(i18n.T(lang, "notifications.task.assigned.message_to_others", notifications.EscapeMarkdown(n.Doer.GetName()), notifications.EscapeMarkdown(n.Assignee.GetName()))).
+		Action(i18n.T(lang, "notifications.common.actions.open_task"), n.Task.GetFrontendURL()).
+		IncludeLinkToSettings(lang)
 }
 
 // ToDB returns the TaskAssignedNotification notification in a format which can be saved in the db
@@ -181,11 +247,15 @@ type TaskDeletedNotification struct {
 	Task *Task      `json:"task"`
 }
 
+// ToTitle returns the translated one-line title for TaskDeletedNotification
+func (n *TaskDeletedNotification) ToTitle(lang string) string {
+	return i18n.T(lang, "notifications.task.deleted.subject", n.Task.Title, n.Task.GetFullIdentifier())
+}
+
 // ToMail returns the mail notification for TaskDeletedNotification
 func (n *TaskDeletedNotification) ToMail(lang string) *notifications.Mail {
 	return notifications.NewMail().
-		Subject(i18n.T(lang, "notifications.task.deleted.subject", n.Task.Title, n.Task.GetFullIdentifier())).
-		Line(i18n.T(lang, "notifications.task.deleted.message", n.Doer.GetName(), n.Task.Title, n.Task.GetFullIdentifier()))
+		Line(i18n.T(lang, "notifications.task.deleted.message", notifications.EscapeMarkdown(n.Doer.GetName()), notifications.EscapeMarkdown(n.Task.Title), notifications.EscapeMarkdown(n.Task.GetFullIdentifier())))
 }
 
 // ToDB returns the TaskDeletedNotification notification in a format which can be saved in the db
@@ -203,17 +273,57 @@ func (n *TaskDeletedNotification) ThreadID() string {
 	return getThreadID(n.Task.ID)
 }
 
+// TaskCreatedNotification represents a TaskCreatedNotification notification
+type TaskCreatedNotification struct {
+	Doer    *user.User `json:"doer"`
+	Task    *Task      `json:"task"`
+	Project *Project   `json:"project"`
+}
+
+// ToTitle returns the translated one-line title for TaskCreatedNotification
+func (n *TaskCreatedNotification) ToTitle(lang string) string {
+	return i18n.T(lang, "notifications.task.created.subject", n.Task.Title, n.Task.GetFullIdentifier())
+}
+
+// ToMail returns the mail notification for TaskCreatedNotification
+func (n *TaskCreatedNotification) ToMail(lang string) *notifications.Mail {
+	return notifications.NewMail().
+		From(n.Doer.GetNameAndFromEmail()).
+		Line(i18n.T(lang, "notifications.task.created.message", notifications.EscapeMarkdown(n.Doer.GetName()), notifications.EscapeMarkdown(n.Task.Title), notifications.EscapeMarkdown(n.Task.GetFullIdentifier()))).
+		Action(i18n.T(lang, "notifications.common.actions.open_task"), n.Task.GetFrontendURL()).
+		IncludeLinkToSettings(lang)
+}
+
+// ToDB returns the TaskCreatedNotification notification in a format which can be saved in the db
+func (n *TaskCreatedNotification) ToDB() interface{} {
+	return n
+}
+
+// Name returns the name of the notification
+func (n *TaskCreatedNotification) Name() string {
+	return "task.created"
+}
+
+// ThreadID returns the thread ID for email threading
+func (n *TaskCreatedNotification) ThreadID() string {
+	return getThreadID(n.Task.ID)
+}
+
 // ProjectCreatedNotification represents a ProjectCreatedNotification notification
 type ProjectCreatedNotification struct {
 	Doer    *user.User `json:"doer"`
 	Project *Project   `json:"project"`
 }
 
+// ToTitle returns the translated one-line title for ProjectCreatedNotification
+func (n *ProjectCreatedNotification) ToTitle(lang string) string {
+	return i18n.T(lang, "notifications.project.created", n.Doer.GetName(), n.Project.Title)
+}
+
 // ToMail returns the mail notification for ProjectCreatedNotification
 func (n *ProjectCreatedNotification) ToMail(lang string) *notifications.Mail {
 	return notifications.NewMail().
-		Subject(i18n.T(lang, "notifications.project.created", n.Doer.GetName(), n.Project.Title)).
-		Line(i18n.T(lang, "notifications.project.created", n.Doer.GetName(), n.Project.Title)).
+		Line(i18n.T(lang, "notifications.project.created", notifications.EscapeMarkdown(n.Doer.GetName()), notifications.EscapeMarkdown(n.Project.Title))).
 		Action(i18n.T(lang, "notifications.common.actions.open_project"), config.ServicePublicURL.GetString()+"projects/")
 }
 
@@ -234,13 +344,17 @@ type TeamMemberAddedNotification struct {
 	Team   *Team      `json:"team"`
 }
 
+// ToTitle returns the translated one-line title for TeamMemberAddedNotification
+func (n *TeamMemberAddedNotification) ToTitle(lang string) string {
+	return i18n.T(lang, "notifications.team.member_added.subject", n.Doer.GetName(), n.Team.Name)
+}
+
 // ToMail returns the mail notification for TeamMemberAddedNotification
 func (n *TeamMemberAddedNotification) ToMail(lang string) *notifications.Mail {
 	return notifications.NewMail().
-		Subject(i18n.T(lang, "notifications.team.member_added.subject", n.Doer.GetName(), n.Team.Name)).
 		From(n.Doer.GetNameAndFromEmail()).
 		Greeting(i18n.T(lang, "notifications.greeting", n.Member.GetName())).
-		Line(i18n.T(lang, "notifications.team.member_added.message", n.Doer.GetName(), n.Team.Name)).
+		Line(i18n.T(lang, "notifications.team.member_added.message", notifications.EscapeMarkdown(n.Doer.GetName()), notifications.EscapeMarkdown(n.Team.Name))).
 		Action(i18n.T(lang, "notifications.common.actions.open_team"), config.ServicePublicURL.GetString()+"teams/"+strconv.FormatInt(n.Team.ID, 10)+"/edit")
 }
 
@@ -276,7 +390,7 @@ func (n *UndoneTaskOverdueNotification) ToMail(lang string) *notifications.Mail 
 		IncludeLinkToSettings(lang).
 		Subject(i18n.T(lang, "notifications.task.overdue.subject", n.Task.Title, n.Project.Title)).
 		Greeting(i18n.T(lang, "notifications.greeting", n.User.GetName())).
-		Line(i18n.T(lang, "notifications.task.overdue.message", n.Task.Title, n.Project.Title, getOverdueSinceString(until, n.User.Language))).
+		Line(i18n.T(lang, "notifications.task.overdue.message", notifications.EscapeMarkdown(n.Task.Title), notifications.EscapeMarkdown(n.Project.Title), getOverdueSinceString(until, n.User.Language))).
 		Action(i18n.T(lang, "notifications.common.actions.open_task"), config.ServicePublicURL.GetString()+"tasks/"+strconv.FormatInt(n.Task.ID, 10)).
 		Line(i18n.T(lang, "notifications.common.have_nice_day"))
 }
@@ -299,15 +413,18 @@ func (n *UndoneTaskOverdueNotification) ThreadID() string {
 // UndoneTasksOverdueNotification represents a UndoneTasksOverdueNotification notification
 type UndoneTasksOverdueNotification struct {
 	User     *user.User
-	Tasks    map[int64]*Task
+	Assigned map[int64]*Task
+	Followed map[int64]*Task
 	Projects map[int64]*Project
 }
 
-// ToMail returns the mail notification for UndoneTasksOverdueNotification
-func (n *UndoneTasksOverdueNotification) ToMail(lang string) *notifications.Mail {
+func (n *UndoneTasksOverdueNotification) overdueSection(lang, heading string, tasks map[int64]*Task) string {
+	if len(tasks) == 0 {
+		return ""
+	}
 
-	sortedTasks := make([]*Task, 0, len(n.Tasks))
-	for _, task := range n.Tasks {
+	sortedTasks := make([]*Task, 0, len(tasks))
+	for _, task := range tasks {
 		sortedTasks = append(sortedTasks, task)
 	}
 
@@ -315,18 +432,33 @@ func (n *UndoneTasksOverdueNotification) ToMail(lang string) *notifications.Mail
 		return sortedTasks[i].DueDate.Before(sortedTasks[j].DueDate)
 	})
 
-	overdueLine := ""
+	section := "**" + i18n.T(lang, heading) + "**\n"
 	for _, task := range sortedTasks {
 		until := time.Until(task.DueDate).Round(1*time.Hour) * -1
-		overdueLine += `* [` + task.Title + `](` + config.ServicePublicURL.GetString() + "tasks/" + strconv.FormatInt(task.ID, 10) + `) (` + n.Projects[task.ProjectID].Title + `), ` + i18n.T("notifications.task.overdue.overdue", getOverdueSinceString(until, n.User.Language)) + "\n"
+		section += `* [` + notifications.EscapeMarkdown(task.Title) + `](` + config.ServicePublicURL.GetString() + "tasks/" + strconv.FormatInt(task.ID, 10) + `) (` + notifications.EscapeMarkdown(n.Projects[task.ProjectID].Title) + `), ` + i18n.T(lang, "notifications.task.overdue.overdue", getOverdueSinceString(until, n.User.Language)) + "\n"
 	}
 
-	return notifications.NewMail().
+	return section
+}
+
+// ToMail returns the mail notification for UndoneTasksOverdueNotification
+func (n *UndoneTasksOverdueNotification) ToMail(lang string) *notifications.Mail {
+	m := notifications.NewMail().
 		IncludeLinkToSettings(lang).
 		Subject(i18n.T(lang, "notifications.task.overdue.multiple_subject")).
 		Greeting(i18n.T(lang, "notifications.greeting", n.User.GetName())).
-		Line(i18n.T(lang, "notifications.task.overdue.multiple_message")).
-		Line(overdueLine).
+		Line(i18n.T(lang, "notifications.task.overdue.multiple_message"))
+
+	for _, section := range []string{
+		n.overdueSection(lang, "notifications.task.overdue.assigned_heading", n.Assigned),
+		n.overdueSection(lang, "notifications.task.overdue.followed_heading", n.Followed),
+	} {
+		if section != "" {
+			m.Line(section)
+		}
+	}
+
+	return m.
 		Action(i18n.T(lang, "notifications.common.actions.open_vikunja"), config.ServicePublicURL.GetString()).
 		Line(i18n.T(lang, "notifications.common.have_nice_day"))
 }
@@ -343,13 +475,22 @@ func (n *UndoneTasksOverdueNotification) Name() string {
 
 // UserMentionedInTaskNotification represents a UserMentionedInTaskNotification notification
 type UserMentionedInTaskNotification struct {
-	Doer  *user.User `json:"doer"`
-	Task  *Task      `json:"task"`
-	IsNew bool       `json:"is_new"`
+	Doer    *user.User `json:"doer"`
+	Task    *Task      `json:"task"`
+	IsNew   bool       `json:"is_new"`
+	Project *Project   `json:"project"`
 }
 
 func (n *UserMentionedInTaskNotification) SubjectID() int64 {
 	return n.Task.ID
+}
+
+// ToTitle returns the translated one-line title for UserMentionedInTaskNotification
+func (n *UserMentionedInTaskNotification) ToTitle(lang string) string {
+	if n.IsNew {
+		return i18n.T(lang, "notifications.task.mentioned.subject_new", n.Doer.GetName(), n.Task.Title, n.Task.GetFullIdentifier())
+	}
+	return i18n.T(lang, "notifications.task.mentioned.subject", n.Doer.GetName(), n.Task.Title, n.Task.GetFullIdentifier())
 }
 
 // ToMail returns the mail notification for UserMentionedInTaskNotification
@@ -358,21 +499,33 @@ func (n *UserMentionedInTaskNotification) ToMail(lang string) *notifications.Mai
 	defer s.Close()
 	formattedDescription := formatMentionsForEmail(s, n.Task.Description)
 
-	var subject string
+	mail := notifications.NewMail().
+		Conversational().
+		From(n.Doer.GetNameAndFromEmail())
+
+	// Add header line
+	action := i18n.T(lang, "notifications.common.actions.mentioned_you", n.Doer.GetName())
 	if n.IsNew {
-		subject = i18n.T(lang, "notifications.task.mentioned.subject_new", n.Doer.GetName(), n.Task.Title)
-	} else {
-		subject = i18n.T(lang, "notifications.task.mentioned.subject", n.Doer.GetName(), n.Task.Title)
+		action = i18n.T(lang, "notifications.common.actions.mentioned_you_new_task", n.Doer.GetName())
 	}
 
-	mail := notifications.NewMail().
-		From(n.Doer.GetNameAndFromEmail()).
-		Subject(subject).
-		Line(i18n.T(lang, "notifications.task.mentioned.message", n.Doer.GetName())).
-		HTML(formattedDescription)
+	headerLine := notifications.CreateConversationalHeader(
+		getDoerAvatarDataURI(n.Doer),
+		action,
+		n.Task.GetFrontendURL(),
+		n.Project.Title,
+		n.Task.GetFullIdentifier(),
+		n.Task.Title,
+	)
+	mail.HeaderLine(headerLine)
+
+	if formattedDescription != "" {
+		mail.HTML(formattedDescription)
+	}
 
 	return mail.
-		Action(i18n.T(lang, "notifications.common.actions.open_task"), n.Task.GetFrontendURL())
+		Action(i18n.T(lang, "notifications.common.actions.open_task"), n.Task.GetFrontendURL()).
+		IncludeLinkToSettings(lang)
 }
 
 // ToDB returns the UserMentionedInTaskNotification notification in a format which can be saved in the db

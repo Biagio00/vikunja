@@ -70,11 +70,6 @@
 				"subject": "Promemoria per \"%[1]s\" (%[2]s)",
 				"message": "Questo è un promemoria amichevole dell'attività \"%[1]s\" (%[2]s)."
 			},
-			"comment": {
-				"subject": "Riguardo a %[1]s",
-				"mentioned_subject": "%[1]s ti ha menzionato in un commento in \"%[2]s\"",
-				"mentioned_message": "**%[1]s** ti ha menzionato in un commento:"
-			},
 			"assigned": {
 				"subject_to_assignee": "Sei stato assegnato a \"%[1]s\" (%[2]s)",
 				"message_to_assignee": "%[1]s ti ha assegnato a \"%[2]s\".",
@@ -87,16 +82,10 @@
 				"subject": "\"%[1]s\" (%[2]s) è ​​stato eliminato",
 				"message": "%[1]s ha eliminato l'attività \"%[2]s\" (%[3]s)"
 			},
-			"mentioned": {
-				"subject_new": "%[1]s ti ha menzionato in una nuova attività \"%[2]s\"",
-				"subject": "%[1]s ti ha menzionato in un'attività \"%[2]s\"",
-				"message": "**%[1]s** ti ha menzionato in un'attività:"
-			},
 			"overdue": {
 				"subject": "L'attività \"%[1]s\" (%[2]s) è ​​in ritardo",
 				"message": "Questo è un promemoria amichevole dell'attività \"%[1]s\" (%[2]s) che è in ritardo di %[3]s e non è ancora stata completata.",
 				"multiple_subject": "I tuoi compiti in ritardo",
-				"multiple_message": "Hai i seguenti compiti scaduti:",
 				"overdue_since": "da %[1]s",
 				"overdue_now": "adesso",
 				"overdue": "in ritardo %[1]s"
@@ -137,7 +126,6 @@
 			"have_nice_day": "Buona giornata!",
 			"copy_url": "Se il pulsante qui sopra non funziona, copia l'Url qui sotto e incollalo nella barra degli indirizzi del tuo browser:",
 			"actions": {
-				"open_task": "Apri attività",
 				"open_vikunja": "Apri Vikunja",
 				"open_project": "Apri progetto",
 				"open_team": "Apri Squadra",

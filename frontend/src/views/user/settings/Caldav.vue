@@ -1,6 +1,6 @@
 <template>
 	<Card
-		v-if="caldavEnabled"
+		v-if="configStore.caldav_enabled"
 		:title="$t('user.settings.caldav.title')"
 	>
 		<p>
@@ -10,12 +10,14 @@
 			v-model="caldavUrl"
 			type="text"
 			readonly
+			:aria-label="$t('user.settings.caldav.urlLabel')"
 		>
 			<template #addon>
 				<XButton
 					v-tooltip="$t('misc.copy')"
 					:shadow="false"
 					icon="paste"
+					:aria-label="$t('misc.copy')"
 					@click="copy(caldavUrl)"
 				/>
 			</template>
@@ -27,57 +29,84 @@
 
 		<p>
 			{{ isLocalUser ? $t('user.settings.caldav.tokensHowTo') : $t('user.settings.caldav.mustUseToken') }}
-			<template v-if="!isLocalUser">
-				<br>
-				<i18n-t
-					keypath="user.settings.caldav.usernameIs"
-					scope="global"
-				>
-					<strong>{{ username }}</strong>
-				</i18n-t>
-			</template>
+			<br>
+			<i18n-t
+				keypath="user.settings.caldav.usernameIs"
+				scope="global"
+			>
+				<strong>{{ username }}</strong>
+			</i18n-t>
 		</p>
 
-		<table
-			v-if="tokens.length > 0"
-			class="table"
-		>
-			<tr>
-				<th>{{ $t('misc.id') }}</th>
-				<th>{{ $t('misc.created') }}</th>
-				<th class="has-text-end">
-					{{ $t('misc.actions') }}
-				</th>
-			</tr>
-			<tr
-				v-for="tk in tokens"
-				:key="tk.id"
+		<p class="mbs-2">
+			<i18n-t
+				keypath="user.settings.caldav.apiTokenHint"
+				scope="global"
 			>
-				<td>{{ tk.id }}</td>
-				<td>{{ formatDateShort(tk.created) }}</td>
-				<td class="has-text-end">
-					<XButton
-						variant="secondary"
-						@click="deleteToken(tk)"
-					>
-						{{ $t('misc.delete') }}
-					</XButton>
-				</td>
-			</tr>
-		</table>
+				<template #link>
+					<RouterLink :to="{name: 'user.settings.apiTokens'}">
+						{{ $t('user.settings.apiTokens.title') }}
+					</RouterLink>
+				</template>
+			</i18n-t>
+		</p>
+
+		<div
+			v-if="tokens.length > 0"
+			class="loader-container"
+			:class="{'is-loading': tokenQuery.isPlaceholderData.value}"
+		>
+			<table class="table">
+				<tr>
+					<th>{{ $t('misc.id') }}</th>
+					<th>{{ $t('misc.created') }}</th>
+					<th class="has-text-end">
+						{{ $t('misc.actions') }}
+					</th>
+				</tr>
+				<tr
+					v-for="tk in tokens"
+					:key="tk.id"
+				>
+					<td>{{ tk.id }}</td>
+					<td>{{ formatDateShort(tk.created) }}</td>
+					<td class="has-text-end">
+						<XButton
+							variant="secondary"
+							@click="deleteToken(tk)"
+						>
+							{{ $t('misc.delete') }}
+						</XButton>
+					</td>
+				</tr>
+			</table>
+		</div>
+
+		<Pagination
+			v-if="totalPages > 1"
+			:total-pages="totalPages"
+			:current-page="page"
+		/>
 
 		<Message
 			v-if="newToken"
 			class="mbe-4"
 		>
-			{{ $t('user.settings.caldav.tokenCreated', {token: newToken.token}) }}<br>
+			<i18n-t
+				keypath="user.settings.caldav.tokenCreated"
+				scope="global"
+			>
+				<template #token>
+					<code>{{ newToken.token }}</code>
+				</template>
+			</i18n-t><br>
 			{{ $t('user.settings.caldav.wontSeeItAgain') }}
 		</Message>
 
 		<XButton
 			icon="plus"
 			class="mbe-4"
-			:loading="service.loading"
+			:loading="createMutation.isPending.value"
 			@click="createToken"
 		>
 			{{ $t('user.settings.caldav.createToken') }}
@@ -95,19 +124,23 @@
 </template>
 
 <script lang="ts" setup>
-import {computed, ref, shallowReactive} from 'vue'
+import {computed, ref} from 'vue'
 import {useI18n} from 'vue-i18n'
+import {useRouteQuery} from '@vueuse/router'
 
 import {CALDAV_DOCS} from '@/urls'
 import {useTitle} from '@/composables/useTitle'
+import {useClampedPage} from '@/composables/useClampedPage'
 import {useCopyToClipboard} from '@/composables/useCopyToClipboard'
-import {success} from '@/message'
 import BaseButton from '@/components/base/BaseButton.vue'
 import Message from '@/components/misc/Message.vue'
 import FormField from '@/components/input/FormField.vue'
-import CaldavTokenService from '@/services/caldavToken'
+import Pagination from '@/components/misc/Pagination.vue'
+import {useQuery} from '@tanstack/vue-query'
+import {caldavTokensQuery, useCreateCaldavTokenMutation, useDeleteCaldavTokenMutation} from '@/client/queries/caldavTokens'
+import {normalizePageNumber} from '@/client/queries/pagination'
 import { formatDateShort } from '@/helpers/time/formatDate'
-import type {ICaldavToken} from '@/modelTypes/ICaldavToken'
+import type {Token} from '@/client/generated'
 import {useConfigStore} from '@/stores/config'
 import {useAuthStore} from '@/stores/auth'
 
@@ -116,29 +149,36 @@ const copy = useCopyToClipboard()
 const {t} = useI18n({useScope: 'global'})
 useTitle(() => `${t('user.settings.caldav.title')} - ${t('user.settings.title')}`)
 
-const service = shallowReactive(new CaldavTokenService())
-const tokens = ref<ICaldavToken[]>([])
-
-service.getAll().then((result: ICaldavToken[]) => {
-	tokens.value = result
-})
-
-const newToken = ref<ICaldavToken>()
-async function createToken() {
-	newToken.value = await service.create({}) as ICaldavToken
-	tokens.value.push(newToken.value)
-}
-
-async function deleteToken(token: ICaldavToken) {
-	const r = await service.delete(token)
-	tokens.value = tokens.value.filter(({id}) => id !== token.id)
-	success(r)
-}
-
 const authStore = useAuthStore()
 const configStore = useConfigStore()
+const caldav_enabled = computed(() => configStore.caldav_enabled)
+const page = useRouteQuery('page', '1', {transform: normalizePageNumber})
+const tokenQuery = useQuery(computed(() => ({
+	...caldavTokensQuery(page.value),
+	enabled: caldav_enabled.value,
+})))
+const tokens = computed(() => tokenQuery.data.value?.items ?? [])
+const totalPages = computed(() => tokenQuery.data.value?.total_pages ?? 0)
+useClampedPage(page, tokenQuery)
+const createMutation = useCreateCaldavTokenMutation()
+const deleteMutation = useDeleteCaldavTokenMutation()
+const newToken = ref<Token>()
+
+async function createToken() {
+	try {
+		newToken.value = await createMutation.mutateAsync()
+	} catch { return }
+}
+
+async function deleteToken(token: Token) {
+	if (!token.id) return
+	try {
+		await deleteMutation.mutateAsync(token.id)
+		if (newToken.value?.id === token.id) newToken.value = undefined
+	} catch { return }
+}
+
 const username = computed(() => authStore.info?.username)
 const caldavUrl = computed(() => `${configStore.apiBase}/dav/principals/${username.value}/`)
-const caldavEnabled = computed(() => configStore.caldavEnabled)
-const isLocalUser = computed(() => authStore.info?.isLocalUser)
+const isLocalUser = computed(() => authStore.info?.is_local_user)
 </script>

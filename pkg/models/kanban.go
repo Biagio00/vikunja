@@ -27,6 +27,9 @@ import (
 	"xorm.io/xorm"
 )
 
+// Every kanban read runs one task query per bucket.
+const maxBucketsPerView = 100
+
 // Bucket represents a kanban bucket
 type Bucket struct {
 	// The unique, numeric id of this bucket.
@@ -43,7 +46,7 @@ type Bucket struct {
 	// How many tasks can be at the same time on this board max
 	Limit int64 `xorm:"default 0" json:"limit" minimum:"0" valid:"range(0|9223372036854775807)"`
 
-	// The number of tasks currently in this bucket
+	// The number of tasks currently in this bucket. On the bucket list, only filled with expand=count.
 	Count int64 `xorm:"-" json:"count"`
 
 	// The position this bucket has when querying all buckets. See the tasks.position property on how to use this.
@@ -58,12 +61,18 @@ type Bucket struct {
 	CreatedBy   *user.User `xorm:"-" json:"created_by" valid:"-"`
 	CreatedByID int64      `xorm:"bigint not null" json:"-"`
 
+	Expand BucketExpandable `xorm:"-" json:"-" query:"expand"`
+
 	// Including the task collection type so we can use task filters on kanban
 	TaskCollection `xorm:"-" json:"-"`
 
 	web.Permissions `xorm:"-" json:"-"`
 	web.CRUDable    `xorm:"-" json:"-"`
 }
+
+type BucketExpandable string
+
+const BucketExpandableCount BucketExpandable = `count`
 
 // TableName returns the table name for this bucket.
 func (b *Bucket) TableName() string {
@@ -90,7 +99,7 @@ func getDefaultBucketID(s *xorm.Session, view *ProjectView) (bucketID int64, err
 	bucket := &Bucket{}
 	_, err = s.
 		Where("project_view_id = ?", view.ID).
-		OrderBy("position asc").
+		OrderBy("position asc, id asc").
 		Get(bucket)
 	if err != nil {
 		return 0, err
@@ -108,6 +117,7 @@ func getDefaultBucketID(s *xorm.Session, view *ProjectView) (bucketID int64, err
 // @Security JWTKeyAuth
 // @Param id path int true "Project ID"
 // @Param view path int true "Project view ID"
+// @Param expand query string false "If set to `count`, each bucket includes the number of tasks in it. Costs one query per bucket."
 // @Success 200 {array} models.Bucket "The buckets"
 // @Failure 500 {object} models.Message "Internal server error"
 // @Router /projects/{id}/views/{view}/buckets [get]
@@ -149,6 +159,12 @@ func (b *Bucket) ReadAll(s *xorm.Session, auth web.Auth, _ string, _ int, _ int)
 	for _, bb := range buckets {
 		if createdBy, has := users[bb.CreatedByID]; has {
 			bb.CreatedBy = createdBy
+		}
+		if b.Expand == BucketExpandableCount {
+			bb.Count, err = countTasksInBucket(s, auth, bb, view)
+			if err != nil {
+				return nil, 0, 0, err
+			}
 		}
 	}
 
@@ -229,6 +245,7 @@ func GetTasksInBucketsForView(s *xorm.Session, view *ProjectView, projects []*Pr
 	}
 
 	originalFilter := opts.filter
+	originalSearch := opts.search
 	for id, bucket := range bucketMap {
 
 		if !strings.Contains(originalFilter, taskPropertyBucketID) {
@@ -240,6 +257,7 @@ func GetTasksInBucketsForView(s *xorm.Session, view *ProjectView, projects []*Pr
 					bucketFilter = "(" + view.BucketConfiguration[id].Filter.Filter + ")"
 				}
 
+				opts.search = originalSearch
 				if view.BucketConfiguration[id].Filter.Search != "" {
 					opts.search = view.BucketConfiguration[id].Filter.Search
 				}
@@ -306,7 +324,7 @@ func GetTasksInBucketsForView(s *xorm.Session, view *ProjectView, projects []*Pr
 // @Param id path int true "Project Id"
 // @Param view path int true "Project view ID"
 // @Param bucket body models.Bucket true "The bucket object"
-// @Success 200 {object} models.Bucket "The created bucket object."
+// @Success 201 {object} models.Bucket "The created bucket object."
 // @Failure 400 {object} web.HTTPError "Invalid bucket object provided."
 // @Failure 404 {object} web.HTTPError "The project does not exist."
 // @Failure 500 {object} models.Message "Internal error"
@@ -352,7 +370,6 @@ func (b *Bucket) Update(s *xorm.Session, _ web.Auth) (err error) {
 			"title",
 			"limit",
 			"position",
-			"project_view_id",
 		).
 		Update(b)
 	return

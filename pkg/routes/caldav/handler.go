@@ -17,23 +17,15 @@
 package caldav
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"net/http"
 	"reflect"
-	"strconv"
-	"strings"
 
-	"code.vikunja.io/api/pkg/db"
-
-	caldav2 "code.vikunja.io/api/pkg/caldav"
+	caldavpkg "code.vikunja.io/api/pkg/caldav"
 	"code.vikunja.io/api/pkg/log"
-	"code.vikunja.io/api/pkg/models"
 	"code.vikunja.io/api/pkg/user"
 	"github.com/labstack/echo/v5"
-	"github.com/samedi/caldav-go"
-	"github.com/samedi/caldav-go/lib"
 )
 
 func getBasicAuthUserFromContext(c *echo.Context) (*user.User, error) {
@@ -44,170 +36,96 @@ func getBasicAuthUserFromContext(c *echo.Context) (*user.User, error) {
 	return u, nil
 }
 
-// ProjectHandler returns all tasks from a project
-func ProjectHandler(c *echo.Context) error {
-	project, err := getProjectFromParam(c)
-	if err != nil && models.IsErrProjectDoesNotExist(err) {
-		return c.String(http.StatusNotFound, "Project not found")
-	}
-	if err != nil {
-		return err
-	}
+var (
+	entryOptions          = handle(resolveEntry, serveOptions)
+	entryGet              = handle(resolveEntry, getEmptyCalendar)
+	entryPropfind         = handle(resolveEntry, propfindEntry)
+	entryMethodNotAllowed = handle(resolveEntry, methodNotAllowed)
 
-	u, err := getBasicAuthUserFromContext(c)
-	if err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "Internal server error").Wrap(err)
-	}
+	principalOptions          = handle(resolvePrincipal, serveOptions)
+	principalGet              = handle(resolvePrincipal, getEmptyCalendar)
+	principalPropfind         = handle(resolvePrincipal, propfindPrincipal)
+	principalMethodNotAllowed = handle(resolvePrincipal, methodNotAllowed)
 
-	storage := &VikunjaCaldavProjectStorage{
-		project: project,
-		user:    u,
-	}
+	homeSetOptions          = handle(resolveHomeSet, serveOptions)
+	homeSetPropfind         = handle(resolveHomeSet, propfindHomeSet)
+	homeSetMethodNotAllowed = handle(resolveHomeSet, methodNotAllowed)
 
-	// Try to parse a task from the request payload
-	body, _ := io.ReadAll(c.Request().Body)
-	// Restore the io.ReadCloser to its original state
-	c.Request().Body = io.NopCloser(bytes.NewBuffer(body))
-	// Parse it
-	vtodo := string(body)
-	if vtodo != "" && strings.HasPrefix(vtodo, `BEGIN:VCALENDAR`) {
-		storage.task, err = caldav2.ParseTaskFromVTODO(vtodo)
+	collectionOptions          = handle(resolveCollection, serveOptions)
+	collectionGet              = handle(resolveCollection, getCollection)
+	collectionPut              = handle(resolveCollection, putCollection)
+	collectionPropfind         = handle(resolveCollection, propfindCollection)
+	collectionPropPatch        = handle(resolveCollection, propPatchCollection)
+	collectionReport           = handle(resolveCollection, reportCollection)
+	collectionMethodNotAllowed = handle(resolveCollection, methodNotAllowed)
+
+	taskOptions          = handle(resolveTask, serveOptions)
+	taskGet              = handle(resolveTask, getTask)
+	taskPut              = handle(resolveTask, putTask)
+	taskDelete           = handle(resolveTask, deleteTask)
+	taskPropfind         = handle(resolveTask, propfindTask)
+	taskPropPatch        = handle(resolveTask, propPatchTask)
+	taskReport           = handle(resolveTask, reportTask)
+	taskMethodNotAllowed = handle(resolveTask, methodNotAllowed)
+)
+
+func handle[T target](resolve func(*echo.Context, *user.User) (T, error), serve func(*echo.Context, *user.User, T) error) echo.HandlerFunc {
+	return func(c *echo.Context) error {
+		u, err := getBasicAuthUserFromContext(c)
 		if err != nil {
-			log.Warningf("[CALDAV] Failed to parse task: %v", err)
-			return models.ErrInvalidData{Message: "Invalid task"}
+			return err
 		}
-	}
-
-	log.Debugf("[CALDAV] Request Body: %v\n", string(body))
-	log.Debugf("[CALDAV] Request Headers: %v\n", c.Request().Header)
-
-	caldav.SetupStorage(storage)
-	caldav.SetupUser("dav/projects")
-	caldav.SetupSupportedComponents([]string{lib.VCALENDAR, lib.VTODO})
-	response := caldav.HandleRequest(c.Request())
-	response.Write(c.Response())
-	return nil
-}
-
-// TaskHandler is the handler which manages updating/deleting a single task
-func TaskHandler(c *echo.Context) error {
-	project, err := getProjectFromParam(c)
-	if err != nil {
-		return err
-	}
-
-	u, err := getBasicAuthUserFromContext(c)
-	if err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "Internal server error").Wrap(err)
-	}
-
-	// Get the task uid
-	taskUID := strings.TrimSuffix(c.Param("task"), ".ics")
-
-	storage := &VikunjaCaldavProjectStorage{
-		project: project,
-		task:    &models.Task{UID: taskUID},
-		user:    u,
-	}
-
-	caldav.SetupStorage(storage)
-	response := caldav.HandleRequest(c.Request())
-	response.Write(c.Response())
-	return nil
-}
-
-// PrincipalHandler handles all request to principal resources
-func PrincipalHandler(c *echo.Context) error {
-	u, err := getBasicAuthUserFromContext(c)
-	if err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "Internal server error").Wrap(err)
-	}
-
-	storage := &VikunjaCaldavProjectStorage{
-		user:        u,
-		isPrincipal: true,
-	}
-
-	// Try to parse a task from the request payload
-	body, _ := io.ReadAll(c.Request().Body)
-	// Restore the io.ReadCloser to its original state
-	c.Request().Body = io.NopCloser(bytes.NewBuffer(body))
-
-	log.Debugf("[CALDAV] Request Body: %v\n", string(body))
-	log.Debugf("[CALDAV] Request Headers: %v\n", c.Request().Header)
-
-	caldav.SetupStorage(storage)
-	caldav.SetupUser("dav/principals/" + u.Username)
-	caldav.SetupSupportedComponents([]string{lib.VCALENDAR, lib.VTODO})
-
-	response := caldav.HandleRequest(c.Request())
-	response.Write(c.Response())
-	return nil
-}
-
-// EntryHandler handles all request to principal resources
-func EntryHandler(c *echo.Context) error {
-	u, err := getBasicAuthUserFromContext(c)
-	if err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, "Internal server error").Wrap(err)
-	}
-
-	storage := &VikunjaCaldavProjectStorage{
-		user:    u,
-		isEntry: true,
-	}
-
-	// Try to parse a task from the request payload
-	body, _ := io.ReadAll(c.Request().Body)
-	// Restore the io.ReadCloser to its original state
-	c.Request().Body = io.NopCloser(bytes.NewBuffer(body))
-
-	log.Debugf("[CALDAV] Request Body: %v\n", string(body))
-	log.Debugf("[CALDAV] Request Headers: %v\n", c.Request().Header)
-
-	caldav.SetupStorage(storage)
-	caldav.SetupUser("dav/principals/" + u.Username)
-	caldav.SetupSupportedComponents([]string{lib.VCALENDAR, lib.VTODO})
-
-	response := caldav.HandleRequest(c.Request())
-	response.Write(c.Response())
-	return nil
-}
-
-func getProjectFromParam(c *echo.Context) (project *models.ProjectWithTasksAndBuckets, err error) {
-	param := c.Param("project")
-	if param == "" {
-		return &models.ProjectWithTasksAndBuckets{}, nil
-	}
-
-	s := db.NewSession()
-	defer s.Close()
-
-	intParam, err := strconv.ParseInt(param, 10, 64)
-	if err != nil {
-		return nil, err
-	}
-
-	if intParam == models.FavoritesPseudoProjectID {
-		return &models.ProjectWithTasksAndBuckets{Project: models.FavoritesPseudoProject}, nil
-	}
-
-	if intParam < models.FavoritesPseudoProjectID {
-		var sf *models.SavedFilter
-		sf, err = models.GetSavedFilterSimpleByID(s, models.GetSavedFilterIDFromProjectID(intParam))
+		t, err := resolve(c, u)
 		if err != nil {
+			return err
+		}
+		return serve(c, u, t)
+	}
+}
+
+const maxPropRequestBodySize = 64 * 1024
+
+// Access is decided first, in its own session: a bad body must not turn a 404 into a 400, nor hold a connection.
+func readBody(c *echo.Context, u *user.User, t target, limit int) ([]byte, error) {
+	if calendar := targetCalendar(t); calendar != nil {
+		if err := caldavpkg.CheckRead(calendar, u); err != nil {
 			return nil, err
 		}
-
-		project = &models.ProjectWithTasksAndBuckets{Project: *sf.ToProject()}
-		return
 	}
+	return readBoundedBody(c, limit)
+}
 
-	p, err := models.GetProjectSimpleByID(s, intParam)
+// A missing object answers 404 whatever the body holds.
+func readObjectBody(c *echo.Context, u *user.User, t taskTarget, limit int) (*taskResource, []byte, error) {
+	object, err := objectResource(u, t)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	body, err := readBoundedBody(c, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	return object, body, nil
+}
 
-	project = &models.ProjectWithTasksAndBuckets{Project: *p}
-	return
+func readBoundedBody(c *echo.Context, limit int) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(c.Request().Body, int64(limit)+1))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errMalformedBody, err)
+	}
+	logRequest(c.Request().Header, body)
+	if len(body) > limit {
+		return nil, errBodyTooLarge
+	}
+	return body, nil
+}
+
+const maxLoggedBodySize = 4096
+
+func logRequest(header http.Header, body []byte) {
+	if len(body) > maxLoggedBodySize {
+		body = body[:maxLoggedBodySize]
+	}
+	log.Debugf("[CALDAV] Request Body: %s", body)
+	log.Debugf("[CALDAV] Request Headers: %v", log.SafeHeaders(header))
 }

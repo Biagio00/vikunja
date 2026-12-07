@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"code.vikunja.io/api/pkg/log"
 
@@ -28,6 +29,27 @@ import (
 )
 
 var validTableName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+// Formats a dumped time value may be in, depending on the database and driver the dump was created with.
+var dumpTimeFormats = []string{
+	time.RFC3339Nano,
+	"2006-01-02 15:04:05.999999999Z07:00",
+	"2006-01-02 15:04:05.999999999",
+	"2006-01-02T15:04:05.999999999",
+	"2006-01-02",
+}
+
+// parseDumpTime parses a time string from a dump. Values without a timezone are
+// interpreted as UTC since that's what dumps are written in.
+func parseDumpTime(value string) (t time.Time, err error) {
+	for _, format := range dumpTimeFormats {
+		t, err = time.ParseInLocation(format, value, time.UTC)
+		if err == nil {
+			return t, nil
+		}
+	}
+	return t, err
+}
 
 func validateTableName(table string) error {
 	if !validTableName.MatchString(table) {
@@ -54,6 +76,45 @@ func Dump() (data map[string][]byte, err error) {
 	}
 
 	return
+}
+
+// nullableUniqueColumns returns the lowercased column names that are part of a
+// unique index and are nullable. It looks at both the database metadata and the
+// table info from the registered xorm beans because the two can disagree for
+// restores from dumps made on a different engine.
+func addUniqueNullableColumns(cols map[string]bool, t *schemas.Table) {
+	for _, index := range t.Indexes {
+		if index.Type != schemas.UniqueType {
+			continue
+		}
+		for _, colInIndex := range index.Cols {
+			c := t.GetColumn(colInIndex)
+			if c != nil && c.Nullable {
+				cols[strings.ToLower(colInIndex)] = true
+			}
+		}
+	}
+}
+
+func nullableUniqueColumns(table string, meta []*schemas.Table) map[string]bool {
+	cols := make(map[string]bool)
+
+	for _, m := range meta {
+		if m.Name == table {
+			addUniqueNullableColumns(cols, m)
+			break
+		}
+	}
+
+	for _, bean := range registeredTables {
+		tableInfo, err := x.TableInfo(bean)
+		if err == nil && tableInfo.Name == table {
+			addUniqueNullableColumns(cols, tableInfo)
+			break
+		}
+	}
+
+	return cols
 }
 
 // Restore restores a table with all its entries
@@ -83,16 +144,57 @@ func Restore(table string, contents []map[string]interface{}) (err error) {
 		log.Fatalf("Could not find table definition for table %s", table)
 	}
 
+	uniqueNullableCols := nullableUniqueColumns(table, meta)
+
 	for _, content := range contents {
 		for colName, value := range content {
+			col := metaForCurrentTable.GetColumn(colName)
+			if col == nil {
+				log.Warningf("Column %s does not exist in table %s, dropping it from the restored data", colName, table)
+				delete(content, colName)
+				continue
+			}
+
+			// SQLite and MySQL dump bools as 0/1, which pgx refuses to bind to a bool column.
+			if col.SQLType.IsBool() {
+				if num, is := value.(float64); is {
+					content[colName] = num != 0
+				}
+				continue
+			}
+
+			strVal, is := value.(string)
+			if !is {
+				continue
+			}
+
+			// Empty strings in nullable unique columns were written as "" by dump (or older dumps)
+			// from SQL NULL. Inserting multiple "" into a unique column fails with a UNIQUE constraint
+			// violation. Restore them as nil so they become SQL NULL.
+			if strVal == "" && uniqueNullableCols[strings.ToLower(colName)] {
+				content[colName] = nil
+				continue
+			}
+
+			if !col.SQLType.IsTime() {
+				continue
+			}
+
 			// Date fields might get restored as 0001-01-01 from null dates. This can have unintended side-effects like
 			// users being scheduled for deletion after a restore.
 			// To avoid this, we set these dates to nil so that they'll end up as null in the db.
-			col := metaForCurrentTable.GetColumn(colName)
-			strVal, is := value.(string)
-			if is && col.SQLType.IsTime() && (strVal == "" || strings.HasPrefix(strVal, "0001-")) {
+			if strVal == "" || strings.HasPrefix(strVal, "0001-") {
 				content[colName] = nil
+				continue
 			}
+
+			// Dumps contain dates as RFC3339 strings, which MySQL and MariaDB reject ("Incorrect
+			// datetime value"). Convert to time.Time and let the driver format it for the target db.
+			t, err := parseDumpTime(strVal)
+			if err != nil {
+				return fmt.Errorf("could not parse time value %q for column %s in table %s: %w", strVal, colName, table, err)
+			}
+			content[colName] = t
 		}
 
 		if _, err := x.Table(table).Insert(content); err != nil {
@@ -127,10 +229,31 @@ func RestoreAndTruncate(table string, contents []map[string]interface{}) (err er
 			return err
 		}
 	} else {
-		if _, err := x.Query("TRUNCATE TABLE ?", table); err != nil {
+		if _, err := x.Query("TRUNCATE TABLE " + x.Quote(table)); err != nil {
 			return err
 		}
 	}
 
 	return Restore(table, contents)
+}
+
+// TruncateAllTables deletes all data from every registered Vikunja table.
+// Used by e2e tests to ensure a clean database state before each test.
+func TruncateAllTables() error {
+	for _, name := range RegisteredTableNames() {
+		if err := validateTableName(name); err != nil {
+			return err
+		}
+
+		if x.Dialect().URI().DBType == schemas.SQLITE {
+			if _, err := x.Query(`DELETE FROM "` + name + `"`); err != nil {
+				return err
+			}
+		} else {
+			if _, err := x.Query("TRUNCATE TABLE " + x.Quote(name)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
